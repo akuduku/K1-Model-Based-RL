@@ -1,5 +1,5 @@
-"""The trainer of the thesis method (mbrl/grad/train.py) for walking (roadmap W5): it runs, writes the file the robot
-loads, its curriculum follows its rule, and standing is unchanged."""
+"""The trainer of the thesis method (mbrl/grad/train.py) for walking (roadmap W5) and the arm raise (A1): it runs,
+writes the file the robot loads, its curriculum follows its rule, and standing is unchanged."""
 
 import json
 import sys
@@ -214,3 +214,54 @@ def test_standing_is_unchanged_by_walking(monkeypatch, tmp_path):
         for k, v in want.items():
             assert row[k] == pytest.approx(v, rel=1e-9, abs=1e-15), k
     assert "Curriculum/command_scale" not in rows[0] and "Grad/speed_error" not in rows[0]
+
+
+REPO = __import__("pathlib").Path(__file__).resolve().parents[1]
+ARM_START = ("--task", "arm", "--init-from", str(REPO / "policies" / "grad-stand-v1c_80.pt"),
+             "--arm-spreads", str(REPO / "steps" / "A1_spreads.json"), "--freeze-normalizer")
+
+
+def test_the_arm_runs_from_the_stand_policy_and_writes_a_73_input_file(monkeypatch, tmp_path, capsys):
+    """A1's path in and out of training (review finding B2): the stand policy widened to 73 inputs, two updates with
+    the start and the final evaluation on the C++ plant (one request in 5 s), the checkpoint and the 73 -> 22 policy
+    file, --strict on.  The stop guard looks at updates 5 and 20 only, so it cannot end this run."""
+    from rl.arm import contract as AC
+    from rl.arm.export import bin_policy, read_bin
+
+    run_main(monkeypatch, tmp_path, *ARM_START, "--strict", "--stop-guard", "--robots", "2", "--steps", "3",
+             "--iterations", "2", "--eval-robots", "2", "--eval-seconds", "5", "--run-name", "a")
+    out = capsys.readouterr().out
+    assert "[eval] failed" not in out and "[export] failed" not in out
+    run = tmp_path / "a"
+    assert json.loads((run / "config.json").read_text())["task"] == "arm"
+    start = json.loads((run / "start_eval.json").read_text())        # the stand guard's reference (--stop-guard)
+    assert all(np.isfinite(start[k]) for k in ("Arm/guard_falls", "Arm/guard_W", "Arm/hold_error_deg"))
+    assert start["Arm/hold_error_deg"] > 60.0                          # the start policy ignores the request
+    rows = [json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()]
+    assert len(rows) == 2
+    for k in ("Arm/request_share", "Energy/shoulder_copper_J", "Energy/arm_height_J", "Cost/start_iteration"):
+        assert np.isfinite(rows[-1][k]), k
+    ck = torch.load(run / "model_2.pt", map_location="cpu", weights_only=False)
+    assert ck["infos"]["task"] == "arm" and ck["infos"]["init_from"].endswith("grad-stand-v1c_80.pt")
+    policy = MLP(AC.OBS_DIM, AC.NUM_ACTIONS).double()
+    policy.load_state_dict({k: v.double() for k, v in ck["actor_state_dict"].items()})
+    obs = torch.randn(32, AC.OBS_DIM, dtype=torch.float64)
+    with torch.no_grad():
+        want = policy(obs).numpy()
+    got = bin_policy(read_bin(run / "deploy_2.bin"))(obs.numpy())
+    assert got.shape == (32, 22) and np.abs(got - want).max() < 1e-5
+
+
+def test_strict_turns_a_failed_export_into_a_stop(monkeypatch, tmp_path, capsys):
+    import rl.arm.export
+
+    def broken(*_a, **_k):
+        raise RuntimeError("forced export failure")
+
+    monkeypatch.setattr(rl.arm.export, "export_bin", broken)
+    args = (*ARM_START, "--robots", "2", "--steps", "2", "--iterations", "1", "--eval-robots", "0")
+    with pytest.raises(RuntimeError, match="forced export failure"):
+        run_main(monkeypatch, tmp_path, *args, "--strict", "--run-name", "s")
+    capsys.readouterr()
+    run_main(monkeypatch, tmp_path, *args, "--run-name", "n")             # without --strict: printed, run goes on
+    assert "[export] failed: RuntimeError: forced export failure" in capsys.readouterr().out

@@ -26,10 +26,19 @@ curriculum multiplies every request by --command-scale (0.25 at the start: forwa
 up when the robots rarely fall and follow the requests (next_command_scale), up to Eric's ranges.  In-run
 evaluation: rl/walk/evaluate.py WalkEval, six fixed commands on the C++ plant.
 
+--task arm (A1, docs/designs/a1_arm_raise_design.md): Full Body's rl/arm task on mbrl/grad/arm_env.py (the stand
+plus a 0/1 request to raise the right arm forward to horizontal; 73 inputs), 60 s episodes.  It starts from a stand
+policy (--init-from, widened by one input with weight 0, mbrl/grad/warm.py; --arm-spreads = S0's normaliser spreads),
+usually with the normaliser frozen.  In-run evaluation: rl/arm/evaluate.py ArmEval (10 requests per 60 s on the C++
+plant).  --strict makes a failed export or evaluation end the run; --stop-guard stops it when standing gets worse
+than the start policy's (updates 5 and 20) or the arm's error stops dropping.
+
     python -m mbrl.grad.train --robots 8 --steps 20 --minutes 30 --no-wandb                       # laptop
     python -m mbrl.grad.train --robots 256 --steps 20 --device cuda --dtype float32 --hours 6     # a T4
     python -m mbrl.grad.train --robots 16 --minutes 40 --term2 weights --no-wandb                 # W3, laptop
     python -m mbrl.grad.train --task walk --robots 16 --minutes 30 --no-wandb                     # W5, laptop
+    python -m mbrl.grad.train --task arm --init-from policies/grad-stand-v1c_80.pt --arm-spreads steps/A1_spreads.json \
+        --freeze-normalizer --strict --stop-guard --robots 16 --minutes 30 --no-wandb             # A1, laptop
 
 Writes <log-root>/<run-name>/model_<it>.pt (rsl-rl's layout), deploy_<it>.bin (the firmware's file), metrics.jsonl.
 """
@@ -66,7 +75,7 @@ def end_cost(env, args, value=None, value_weight: float = 1.0) -> torch.Tensor:
 
 
 def window(env: GradStand, policy: MLP, args, alive_age: torch.Tensor | None = None, value=None,
-           value_weight: float = 1.0) -> dict:
+           value_weight: float = 1.0, on_costate=None) -> dict:
     """One look-ahead window.  -> observations, actions, d(objective)/d(action) (clipped per robot), numbers to log.
 
     Forward without a graph, remembering the state before every control step and every random draw.  Backward one
@@ -75,7 +84,9 @@ def window(env: GradStand, policy: MLP, args, alive_age: torch.Tensor | None = N
     length of the window; `window_one_graph` is the same calculation in a single graph (the test compares them).
 
     value (value.ValueLearner or None): term 2 at the window's end is -V(x(T)) (end_cost); the window then also
-    returns the critic's inputs and the TD(lambda) targets of V (full reward, falls charged as in the objective)."""
+    returns the critic's inputs and the TD(lambda) targets of V (full reward, falls charged as in the objective).
+    on_costate (a check's callback, None in training): called as on_costate(t, co_state) with the co-state at the
+    window's end (t = K) and before every control step going back (t = K-1 .. 0)."""
     B, K, dev = env.B, args.steps, env.device
     crits, full_rewards = [], []
     walk_stats = {"speed_error": [], "requested_speed": [], "feet_air": [], "slip_speed": [], "tilt_deg": []}  # walking
@@ -94,6 +105,7 @@ def window(env: GradStand, policy: MLP, args, alive_age: torch.Tensor | None = N
     pushed = torch.zeros(B, dtype=torch.bool, device=dev)
     states, noises, epss, pushes, lives, falls, discs = [], [], [], [], [], [], []
     obs_list, act_list, grads = [], [], []
+    requests, arm_err, shoulder = [], [], {}     # A1 (GradArm): the request per step, the arm's error, its joules
     alive = torch.ones(B, dtype=torch.bool, device=dev)
     fell_now = torch.zeros(B, dtype=torch.bool, device=dev)
     reward_sum, watts, objective, disc = 0.0, [], 0.0, 1.0
@@ -129,6 +141,11 @@ def window(env: GradStand, policy: MLP, args, alive_age: torch.Tensor | None = N
                         heat_r = heat_r + info[key] * POLICY_DT
             if push is not None:
                 pushed |= push.abs().sum(-1) > 0
+            if "request" in info:       # A1: who is asked to raise the arm, and how far it is from its reference
+                requests.append(info["request"] > 0.5)
+                arm_err.append(torch.rad2deg((info["rsp_angle"] - info["ref"]).abs()) * live)
+                for key in ("shoulder_supplied_J", "shoulder_copper_J", "shoulder_gearbox_J"):
+                    shoulder[key] = shoulder.get(key, 0.0) + (info[key] * live).sum()
             for k, v in info.get("terms", {}).items():
                 terms_sum[k] = terms_sum.get(k, 0.0) + (v * live).sum()
             if "reward_all" in info:
@@ -201,6 +218,8 @@ def window(env: GradStand, policy: MLP, args, alive_age: torch.Tensor | None = N
     env.set_state({**end, **leaves})
     term2 = end_cost(env, args, value, value_weight)
     lam = co_state(-disc * (term2 * alive.to(term2.dtype)).mean(), leaves)
+    if on_costate is not None:
+        on_costate(K, lam)
     objective -= disc * float((term2.detach() * alive.to(term2.dtype)).mean())
     sizes = [costate_sizes(lam)]      # the co-state at the end, then before every step going back
     for t in reversed(range(K)):
@@ -216,6 +235,8 @@ def window(env: GradStand, policy: MLP, args, alive_age: torch.Tensor | None = N
         after = env.get_state()
         part = part + sum((lam[k] * after[k]).sum() for k in env.FLOAT_STATE)     # everything later, through this step
         lam = co_state(part, leaves)
+        if on_costate is not None:
+            on_costate(t, lam)
         sizes.append(costate_sizes(lam))
     env.set_state(end)               # the next window goes on from the end of this one
     g = torch.stack(grads[::-1])     # the hooks ran last step first; they saw d(objective)/d(action)
@@ -230,7 +251,21 @@ def window(env: GradStand, policy: MLP, args, alive_age: torch.Tensor | None = N
     for name in sizes[0]:
         gradient[f"costate_{name}_end"], gradient[f"costate_{name}_start"] = trace[name][-1][1], trace[name][0][1]
     n_live = max(float(live_steps), 1.0)
-    return {**value_out, "obs": torch.stack(obs_list), "act": torch.stack(act_list), "g": g, "fell": fell_now,
+    arm = {}
+    if requests:      # A1: the gradient and the arm's error for robots asked to raise (on) and not (off)
+        on, err = torch.stack(requests), torch.stack(arm_err)                  # (K, B)
+        livem = torch.stack(lives) > 0
+        cut = norms >= 0.999 * args.clip * norms.median(dim=1, keepdim=True).values
+        for tag, sel in (("on", on), ("off", ~on)):
+            m = sel & livem
+            if bool(m.any()):
+                arm[f"median_{tag}"] = float(norms[m].median())
+                arm[f"clipped_{tag}"] = float(cut[m].float().mean())
+                arm[f"track_error_{tag}_deg"] = float(err[m].mean())
+        arm["request_share"] = float(on[livem].float().mean()) if bool(livem.any()) else 0.0
+        for key, v in shoulder.items():
+            arm[key] = float(v) / n_live                                         # per robot and control step
+    return {**value_out, "arm": arm, "obs": torch.stack(obs_list), "act": torch.stack(act_list), "g": g, "fell": fell_now,
             "stats": {"reward_step": reward_sum / (B * K), "copper_W": sum(watts) / len(watts),
                       "term2": float(term2.detach().mean()), "grad_median": float(norms.median()),
                       "grad_max_over_median": float(norms.max() / norms.median().clamp_min(1e-30)),
@@ -294,8 +329,19 @@ def next_command_scale(scale: float, recent: list, args) -> float:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--task", choices=("stand", "walk"), default="stand",
-                    help="stand (W1, W3) or walk (W5: rl/walk's task, the firmware's sprint agent, a curriculum)")
+    ap.add_argument("--task", choices=("stand", "walk", "arm"), default="stand",
+                    help="stand (W1, W3), walk (W5: rl/walk's task, the firmware's sprint agent, a curriculum) or "
+                         "arm (A1: rl/arm's task, raise the right arm on a request)")
+    ap.add_argument("--init-from", default=None,
+                    help="arm: start from this stand checkpoint (72 inputs), widened by the request (mbrl/grad/warm.py)")
+    ap.add_argument("--arm-spreads", default=None, help="arm: S0's normaliser spreads for the right arm's inputs (JSON)")
+    ap.add_argument("--freeze-normalizer", action="store_true", help="the network's input normaliser is not updated")
+    ap.add_argument("--strict", action="store_true", help="a failed export or evaluation ends the run")
+    ap.add_argument("--stop-guard", action="store_true",
+                    help="arm: evaluate the start policy; stop at updates 5 and 20 if the falls while no raise is asked "
+                         "for exceed the start's + 2 points or its watts the start's + 10 %%; stop if the arm's error "
+                         "with the request on has not dropped for --guard-patience updates")
+    ap.add_argument("--guard-patience", type=int, default=20)
     ap.add_argument("--run-name", default="grad-stand")
     ap.add_argument("--robots", type=int, default=8, help="0 = as many as fit: measured on the GPU at the start")
     ap.add_argument("--max-robots", type=int, default=1024, help="upper bound for --robots 0")
@@ -357,6 +403,16 @@ def main():
     ap.add_argument("--eval-every-min", type=float, default=20.0)
     ap.add_argument("--eval-robots", type=int, default=64, help="robots of the evaluation on the C++ plant; 0 = none")
     ap.add_argument("--eval-device", default="cpu")
+    ap.add_argument("--eval-seconds", type=float, default=None, help="arm: length of the evaluation's episode (60 s)")
+    ap.add_argument("--eval-moving-pushes", action="store_true",
+                    help="arm: the old in-run evaluation (before 3 Dec evening): each call meets new pushes from the "
+                         "training's random stream; default: the same pushes every call, training's stream untouched")
+    ap.add_argument("--w-track", type=float, default=None,
+                    help="arm: arm_track's weight per rad^2 per second (default rl/arm/task.py ArmParams.w_track; "
+                         "stage S6 sets it)")
+    ap.add_argument("--arm-cost", choices=("a1", "stand+track"), default="a1",
+                    help="arm: a1 = the stand terms against the reference pose (D1, D2); stand+track = the stand cost "
+                         "unchanged plus arm_track (with --w-track 0 exactly the stand cost: the control for S6)")
     ap.add_argument("--videos", action="store_true",
                     help="walk: with every evaluation a video of the policy (needs MuJoCo rendering: MUJOCO_GL=egl on "
                          "a GPU machine) and the Hamiltonian figure of that episode")
@@ -371,7 +427,17 @@ def main():
     ap.add_argument("--fake-oom", action="store_true", help=argparse.SUPPRESS)   # test of the out-of-memory path
     ap.add_argument("--wandb-entity", default=os.environ.get("WANDB_ENTITY", "karl-jahnel-universit-t-leipzig"))
     args = ap.parse_args()
-    walk = args.task == "walk"
+    walk, arm = args.task == "walk", args.task == "arm"
+    if (args.init_from or args.arm_spreads or args.stop_guard or args.w_track is not None
+            or args.arm_cost != "a1") and not arm:
+        ap.error("--init-from, --arm-spreads, --stop-guard, --w-track and --arm-cost need --task arm")
+    arm_params = None
+    if arm:            # the task's parameters, the same for training, the in-run evaluation and the video
+        from rl.arm.task import ArmParams
+        arm_params = ArmParams(cost=args.arm_cost, **({} if args.w_track is None else {"w_track": args.w_track}))
+        args.w_track = arm_params.w_track           # config.json shows the weight that was used
+    if arm and args.resume and args.init_from:
+        ap.error("--resume and --init-from: one or the other")
     if args.stand_only:     # stand in the walk contract and world: no requests, so no curriculum either
         if not walk:
             ap.error("--stand-only needs --task walk")
@@ -379,7 +445,7 @@ def main():
     if args.term2 is None:
         args.term2 = "weights" if walk else "fixed"
     if args.episode_s is None:
-        args.episode_s = 20.0 if walk else 10.0
+        args.episode_s = 20.0 if walk else 60.0 if arm else 10.0
     if args.threads:
         torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed)
@@ -401,11 +467,18 @@ def main():
     else:
         world = {} if args.quiet else {"obs_noise": OBS_NOISE, "push_dv": 0.3, "delay_ms": (10.0, 70.0)}
         obs_dim, critic_dim = C.OBS_DIM, C.OBS_DIM + 6
+    if arm:    # the stand's world, one more input (the request)
+        from mbrl.grad.arm_env import GradArm
+        from rl.arm import contract as AC
+        obs_dim, critic_dim = AC.OBS_DIM, AC.OBS_DIM + 6
 
     def make_env(robots: int):
         if walk:
             return GradWalk(robots, seed=args.seed, device=args.device, dtype=dtype, command_scale=curriculum["scale"],
                             air_time_smooth=args.air_time_smooth, gait_clock=args.gait_clock, **world)
+        if arm:
+            return GradArm(robots, seed=args.seed, schedule="train", params=arm_params, device=args.device, dtype=dtype,
+                           **world)
         return GradStand(robots, seed=args.seed, device=args.device, dtype=dtype, **world)
 
     if args.robots <= 0:      # measure one short window with 64 robots, then take what fits in 60 % of the GPU
@@ -427,6 +500,24 @@ def main():
                   f"{args.robots} robots", flush=True)
     env = make_env(args.robots)
     policy = MLP(obs_dim, NA, last_scale=0.01).to(device=args.device, dtype=dtype)
+    start_cost = {}
+    if args.init_from:     # A1: the stand policy, one input more with weight 0: the same actions at update 0
+        from mbrl.grad.warm import widen
+        start_ck = torch.load(args.init_from, map_location="cpu", weights_only=False)
+        spreads = json.loads(Path(args.arm_spreads).read_text()) if args.arm_spreads else None
+        policy = widen(start_ck, obs_dim - int(start_ck["actor_state_dict"]["mlp.0.weight"].shape[1]), spreads)
+        policy = policy.to(device=args.device, dtype=dtype).train()
+        infos = start_ck.get("infos", {})
+        start_cost = {"Cost/start_iteration": int(start_ck.get("iter", 0)),
+                      "Cost/start_executed_steps": int(infos.get("executed_steps", 0))}
+        if "hours" in infos:
+            start_cost["Cost/start_hours"] = float(infos["hours"])
+        print(f"[grad] start: {args.init_from} (update {start_cost['Cost/start_iteration']}, "
+              f"{start_cost['Cost/start_executed_steps']} robot-steps), widened to {obs_dim} inputs"
+              + (f", spreads of columns {sorted(int(c) for c in spreads)} from {args.arm_spreads}" if spreads else ""),
+              flush=True)
+    elif arm:
+        print("[grad] arm without --init-from: the network starts random", flush=True)
     value = MLP(critic_dim, 1)          # with --term2 fixed not used; kept in the file so the layout is rsl-rl's
     learner_v = None
     if args.value_start is None:
@@ -466,6 +557,13 @@ def main():
                                        gait_clock=args.gait_clock > 0),
                             args.eval_robots, device=args.eval_device,
                             **({"seconds": 20.0, "commands": ((0.0, 0.0, 0.0),)} if args.stand_only else {}))
+    elif args.eval_robots > 0 and arm:   # 10 requests in 60 s, the training's world and the quiet one
+        from rl.arm.env import ArmConfig
+        from rl.arm.evaluate import ArmEval
+        evaluate = ArmEval(ArmConfig(num_envs=args.eval_robots, device=args.eval_device, dtype="float32", seed=args.seed,
+                                     params=arm_params),
+                           args.eval_robots, device=args.eval_device, seconds=args.eval_seconds,
+                           same_pushes=not args.eval_moving_pushes)
     elif args.eval_robots > 0:
         from rl.stand.env import StandConfig
         from rl.stand.evaluate import StandEval
@@ -491,9 +589,13 @@ def main():
             x = obs["policy"]
             return policy(x.to(device=args.device, dtype=dtype)).to(device=x.device, dtype=x.dtype)
 
+    outer = {}       # filled when the loop starts (save() may run before it: never; kept for the hours in A1's file)
+
     def save() -> Path:
         if walk:
             from rl.walk.export import export_bin       # the firmware's sprint agent, 75 -> 22
+        elif arm:
+            from rl.arm.export import export_bin        # A1: 73 -> 22 (no firmware agent)
         else:
             from rl.stand.export import export_bin      # the firmware's stand agent, 72 -> 22
         state = {k: (v.detach().cpu().float() if v.is_floating_point() else v.detach().cpu())
@@ -501,6 +603,9 @@ def main():
         ck = checkpoint(policy, value, iteration, {"executed_steps": env_steps, "method": "grad", "term2": args.term2})
         if walk:
             ck["infos"].update(task="walk", command_scale=curriculum["scale"])
+        if arm:
+            ck["infos"].update(task="arm", init_from=args.init_from, arm_spreads=args.arm_spreads,
+                               hours=(time.time() - outer["t0"]) / 3600.0 if "t0" in outer else 0.0)
         if args.term2 == "weights":
             ck["infos"]["term2_weights"] = dict(zip(learner_v.names, learner_v.s_target.tolist()))
         ck["actor_state_dict"] = state
@@ -514,10 +619,17 @@ def main():
             else:
                 export_bin(path, path.with_name(f"deploy_{iteration}.bin"))
         except Exception as exc:  # noqa: BLE001
+            if args.strict:
+                raise
             print(f"[export] failed: {type(exc).__name__}: {exc}", flush=True)
         return path
 
     video = None
+    if arm and args.videos:    # one quiet 12 s episode with two raises on the C++ plant, and its Hamiltonian figure
+        from rl.arm.env import ArmConfig
+        from rl.arm.video import ArmVideo
+        video = ArmVideo(ArmConfig(num_envs=1, device="cpu", dtype="float32", seed=args.seed, params=arm_params),
+                         run_dir / "videos")
     if walk and args.videos:   # one quiet episode on the C++ plant, the requests changing, and its Hamiltonian figure
         from rl.walk.env import WalkConfig
         from rl.walk.video import WalkVideo
@@ -543,7 +655,7 @@ def main():
             path, extra = result if isinstance(result, tuple) else (result, {})
             out.update({k: v for k, v in extra.items() if v})
             if path:
-                out["Video/walk"] = path
+                out["Video/arm" if arm else "Video/walk"] = path
         return out
 
     def to_wandb(media: dict) -> dict:
@@ -554,7 +666,7 @@ def main():
         return {k: (wandb.Video(str(v), format="mp4") if str(v).endswith(".mp4") else wandb.Image(str(v)))
                 for k, v in media.items()}
 
-    print(f"[grad] {args.task} from scratch: {args.robots} robots x {args.steps} control steps per window on {args.device} "
+    print(f"[grad] {args.task} {'from ' + Path(args.init_from).name if args.init_from else 'from scratch'}: {args.robots} robots x {args.steps} control steps per window on {args.device} "
           f"({args.dtype}), world {'quiet' if args.quiet else 'with noise, pushes, delay'}, logs -> {run_dir}"
           + (f"; requests x {curriculum['scale']:g} (curriculum up to {args.command_scale_max:g})" if walk else ""),
           flush=True)
@@ -562,6 +674,50 @@ def main():
     old = signal.signal(signal.SIGINT, lambda *_: stop.update(why="SIGINT"))
     budget = max(args.minutes, 60 * args.hours)
     t0 = time.time()
+    outer["t0"] = t0
+    guard = {"start": None, "best": float("inf"), "best_at": 0, "recent": []}
+
+    def run_eval(it: int) -> dict:
+        """The in-run evaluation; with --strict a failure ends the run.  -> {Eval/..., Arm/...} or {}."""
+        try:
+            out = {k: float(v) for k, v in evaluate(act, it).items()}
+        except Exception as exc:  # noqa: BLE001  (an evaluation must never end a training, unless --strict)
+            if args.strict:
+                raise
+            print(f"[eval] failed: {type(exc).__name__}: {exc}", flush=True)
+            return {}
+        if arm:
+            for k in ("hold_error_deg", "hold_action", "raises_completed"):
+                out[f"Arm/{k}"] = out.get(f"Eval/{k}", float("nan"))
+            # the stand guard (decided 3 Dec): no raise asked and the arm's reference back home ("settled");
+            # "request off" alone includes lowering the arm, which rule B (the known answer) pays +80 % for
+            out["Arm/guard_falls"] = out.get("Eval/fell_settled", float("nan"))
+            out["Arm/guard_W"] = out.get("Eval/watts_settled", float("nan"))
+            out["Arm/request_off_falls"] = out.get("Eval/fell_request_off", float("nan"))
+            out["Arm/request_off_W"] = out.get("Eval/watts_request_off", float("nan"))
+        return out
+
+    def guard_check(it: int, ev: dict) -> str | None:
+        """--stop-guard against the start policy's evaluation (updates 5 and 20)."""
+        s = guard["start"]
+        if s is None or not ev:
+            return None
+        if ev["Arm/guard_falls"] > s["Arm/guard_falls"] + 0.02:
+            return (f"stop guard at update {it}: falls with the arm settled home {ev['Arm/guard_falls']:.1%} > start "
+                    f"{s['Arm/guard_falls']:.1%} + 2 points")
+        if ev["Arm/guard_W"] > 1.10 * s["Arm/guard_W"]:
+            return (f"stop guard at update {it}: {ev['Arm/guard_W']:.2f} W with the arm settled home > start "
+                    f"{s['Arm/guard_W']:.2f} W + 10 %")
+        return None
+
+    if arm and args.stop_guard and evaluate is not None:      # the start policy's numbers: the guard's reference
+        guard["start"] = run_eval(0)
+        if guard["start"]:
+            print("[grad] start policy: " + "  ".join(f"{k.split('/')[-1]} {v:.3g}" for k, v in guard["start"].items()
+                                                       if k.startswith("Arm/")), flush=True)
+            (run_dir / "start_eval.json").write_text(json.dumps(guard["start"], indent=1) + "\n")
+            if run is not None:
+                run.log({**guard["start"], **start_cost}, step=0)
     last = {"save": t0, "eval": t0}
     max_age = round(args.episode_s / POLICY_DT)
     # staggered ages: every window contains robots that have just started, not only robots in the middle of a stand
@@ -607,7 +763,8 @@ def main():
                         group["lr"] = args.lr * delta / args.delta
                 target = w["act"] + delta * g / g.square().mean().sqrt().clamp_min(1e-30)
                 obs_b, target_b = w["obs"].flatten(0, 1), target.flatten(0, 1)
-                policy.obs_normalizer.update(obs_b)
+                if not args.freeze_normalizer:
+                    policy.obs_normalizer.update(obs_b)
                 with torch.no_grad():
                     before = policy(obs_b)
                 loss = torch.zeros(())
@@ -658,15 +815,41 @@ def main():
                        **{f"Gradient/{k}": v for k, v in w["gradient"].items()},
                        **{f"Energy/{k}": v for k, v in w["energy"].items()},
                        **{f"Reward/{k}": v for k, v in w["reward"].items()},
-                       **{f"Walk/{k}": v for k, v in w["walk"].items()}}
+                       **{f"Walk/{k}": v for k, v in w["walk"].items()}, **start_cost}
+                if arm:          # the gradient and the arm's error, split by the request; the shoulder's joules
+                    a_ = w["arm"]
+                    row.update({f"Grad/{k}": a_[k] for k in ("median_on", "median_off", "clipped_on", "clipped_off")
+                                if k in a_})
+                    row.update({f"Arm/{k}": a_[k] for k in ("track_error_on_deg", "track_error_off_deg",
+                                                            "request_share") if k in a_})
+                    row.update({f"Energy/{k}": a_[k] for k in ("shoulder_supplied_J", "shoulder_copper_J",
+                                                               "shoulder_gearbox_J") if k in a_})
+                    with torch.no_grad():
+                        from rl.arm.task import arm_height_energy
+                        q = env.plant.q.detach()
+                        q_home = q.clone()
+                        q_home[:, 7:] = env.contract.default_qpos
+                        row["Energy/arm_height_J"] = float(arm_height_energy(env.model, q, q_home).mean())
+                forced = arm and args.stop_guard and iteration in (5, 20)
                 evaluated = False
-                if evaluate is not None and args.eval_every_min > 0 and (now - last["eval"]) / 60 >= args.eval_every_min:
-                    try:
-                        row.update({k: float(v) for k, v in evaluate(act, iteration).items()})
-                        evaluated = True
-                    except Exception as exc:  # noqa: BLE001  (an evaluation must never end a training)
-                        print(f"[eval] failed: {type(exc).__name__}: {exc}", flush=True)
+                if evaluate is not None and (forced or (args.eval_every_min > 0
+                                                        and (now - last["eval"]) / 60 >= args.eval_every_min)):
+                    ev = run_eval(iteration)
+                    row.update(ev)
+                    evaluated = bool(ev)
                     last["eval"] = time.time()
+                    if forced and stop["why"] is None:
+                        stop["why"] = guard_check(iteration, ev)
+                if arm and args.stop_guard and "Arm/track_error_on_deg" in row:   # the arm's error stops dropping
+                    guard["recent"] = (guard["recent"] + [row["Arm/track_error_on_deg"]])[-10:]
+                    level = sum(guard["recent"]) / len(guard["recent"])
+                    if level < 0.99 * guard["best"]:
+                        guard["best"], guard["best_at"] = level, iteration
+                    elif iteration - guard["best_at"] >= args.guard_patience and len(guard["recent"]) == 10 \
+                            and stop["why"] is None:
+                        stop["why"] = (f"stop guard at update {iteration}: the arm's error with the request on "
+                                       f"(mean of 10 updates) has not dropped since update {guard['best_at']} "
+                                       f"({guard['best']:.2f} deg)")
                 # every evaluated update is saved too: the scoring picks among evaluated updates with a policy file
                 if evaluated or (args.save_every_min > 0 and (now - last["save"]) / 60 >= args.save_every_min):
                     save()
@@ -688,7 +871,11 @@ def main():
                          if args.term2 == "weights" else "")
                       + (f"  speed err {s['speed_error']:.2f} of {s['requested_speed']:.2f} m/s  feet in air "
                          f"{s['feet_air']:.0%}  slip {s['slip_speed']:.2f} m/s  requests x{curriculum['scale']:g}"
-                         if walk else "") + extra,
+                         if walk else "")
+                      + (f"  arm err on {row.get('Arm/track_error_on_deg', float('nan')):.1f} off "
+                         f"{row.get('Arm/track_error_off_deg', float('nan')):.1f} deg  |g| on/off "
+                         f"{row.get('Grad/median_on', float('nan')):.3g}/{row.get('Grad/median_off', float('nan')):.3g}"
+                         if arm else "") + extra,
                       flush=True)
                 if budget > 0 and (time.time() - t0) / 60 > budget:
                     stop["why"] = f"time budget of {budget:g} min used up"
@@ -697,11 +884,13 @@ def main():
     final = {}
     if evaluate is not None:
         try:
-            final = {k: float(v) for k, v in evaluate(act, iteration).items()}
+            final = run_eval(iteration)
             media = make_media(iteration, w) if w is not None else {}       # the final policy's figures and video
             if run is not None:
                 run.log({**final, **to_wandb(media)}, step=iteration)
         except Exception as exc:  # noqa: BLE001
+            if args.strict:
+                raise
             print(f"[eval] failed: {type(exc).__name__}: {exc}", flush=True)
     path = save()
     print(f"[grad] {'stopped: ' + stop['why'] if stop['why'] else 'done'} after iteration {iteration} "

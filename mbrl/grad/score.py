@@ -13,6 +13,13 @@ Standing:
    pushed (rl/stand/eval_mujoco.py).
 3. Prints the numbers and the row for the table in docs/EXPERIMENTS.md.
 
+A1 (arm): the checkpoint that counts is the lowest hold error among the in-run evaluations that pass the stand guard
+(falls with no raise asked at most the start policy's + 2 points, its watts at most + 10 %; start_eval.json).  Four
+rows: the start policy (the request ignored), rule A, rule B, the learner; each 3 seeds x 128 robots x 60 s on the C++
+plant (Full Body rl/arm/evaluate.py), quiet once, and in MuJoCo quiet and pushed (rl/arm/eval_mujoco.py).  The
+shoulder's own energy (supplied, copper, gearbox per joint) and the arm's height energy come from the Python plant
+(mbrl/grad/arm_env.py GradArm, scoring schedule) for rule B and the learner.  -> outputs/steps/A1/score.json.
+
 Walking (W5): the same, per command of Full Body rl/walk/evaluate.py COMMANDS (stand, forward 0.5 and 1.0 m/s, back
 0.5, sideways 0.5, turn 1 rad/s).  The checkpoint that counts: the fewest falls over the six commands, and among
 equals the lowest speed error.  MuJoCo: rl/walk/eval_mujoco.py, 20 s per command, quiet and pushed.
@@ -66,6 +73,18 @@ def best_checkpoint(run: Path, task: str = "stand") -> tuple[dict, list]:
     scored = [r for r in rows if "Eval/fell" in r and (run / f"deploy_{r['iteration']}.bin").exists()]
     if not scored:
         raise ValueError(f"{run}: no evaluation with a deploy_<it>.bin beside it")
+    if task == "arm":
+        start = json.loads((run / "start_eval.json").read_text()) if (run / "start_eval.json").exists() else None
+        # the stand guard: no raise asked and the arm's reference home ("settled"); runs evaluated before 3 Dec
+        # have only "request off" (which includes lowering the arm)
+        f, w = (("Eval/fell_settled", "Eval/watts_settled") if start is not None and "Eval/fell_settled" in start
+                else ("Eval/fell_request_off", "Eval/watts_request_off"))
+        guard_ok = lambda r: start is None or (  # noqa: E731
+            r.get(f, 1.0) <= start[f] + 0.02 and r.get(w, float("inf")) <= 1.10 * start[w])
+        passing = [r for r in scored if guard_ok(r)]
+        if not passing:
+            raise ValueError(f"{run}: no in-run evaluation passes the stand guard")
+        return min(passing, key=lambda r: r["Eval/hold_error_deg"]), rows
     if task == "walk":
         error = lambda r: r["Eval/speed_error"] if r["Eval/speed_error"] == r["Eval/speed_error"] else float("inf")  # noqa: E731
         return min(scored, key=lambda r: (r["Eval/fell"], error(r))), rows
@@ -169,6 +188,117 @@ def score_walk(run: Path, chosen: dict, best: dict, rows: list, args) -> None:
           f"{fwd['joule_per_m']:.0f} J/m |")
 
 
+# ---------------------------------------------------------------------------------------------------- A1 (arm)
+def arm_policies(run: Path, it: int) -> dict:
+    """The four rows: name -> (policy(obs (B,73)) -> (B,22), rule or None)."""
+    from rl.arm.evaluate import load_arm_policy
+    config = json.loads((run / "config.json").read_text())
+    resolve = lambda p: p if Path(p).is_absolute() or Path(p).exists() else REPO / p  # noqa: E731
+    start = resolve(config.get("init_from") or "policies/grad-stand-v1c_80.pt")
+    spreads_file = resolve(config.get("arm_spreads") or "steps/A1_spreads.json")
+    spreads = json.loads(Path(spreads_file).read_text())
+    net, _ = load_arm_policy(start, spreads, dtype=torch.float64)
+    learner, _ = load_arm_policy(run / f"deploy_{it}.bin", dtype=torch.float64)
+    return {"start (request ignored)": (net, None), "rule A": (net, "A"), "rule B": (net, "B"),
+            f"learner, update {it}": (learner, None)}
+
+
+def arm_on_ph(policy, rule, robots: int, seed: int, quiet: bool, seconds: float = 60.0) -> dict:
+    from rl.arm.baselines import RulePolicy
+    from rl.arm.env import ArmConfig, ArmEnv
+    from rl.arm.env import quiet as make_quiet
+    from rl.arm.evaluate import play
+    cfg = ArmConfig(num_envs=robots, device="cpu", dtype="float32", seed=seed, schedule="score")
+    env = ArmEnv(make_quiet(cfg) if quiet else cfg)
+    net = policy if rule is None else RulePolicy(policy, rule, env.task, lambda: env.mem["ref"], n_in=73)
+    with torch.no_grad():
+        return play(env, lambda o: net(o["policy"].double()).float(), seconds)
+
+
+def arm_energy(policy, rule, robots: int, seconds: float, seed: int = 3) -> dict:
+    """The Python plant (per-joint book), scoring schedule, quiet: the shoulder's joules and watts over the holds (the
+    last 0.5 s of each request), the arm's height energy there, and the whole robot's watts with no raise asked."""
+    from mbrl.grad.arm_env import RSP, GradArm
+    from mbrl.grad.env import POLICY_DT
+    from rl.arm.baselines import RulePolicy
+    from rl.arm.task import arm_height_energy
+    torch.manual_seed(seed)
+    env = GradArm(robots, seed=seed, schedule="score", dtype=torch.float64)
+    net = policy if rule is None else RulePolicy(policy, rule, env.task, lambda: env.mem["ref"], n_in=73)
+    p = env.task.p
+    sums = {k: 0.0 for k in ("supplied", "copper", "gearbox", "height", "hold_n", "off_W", "off_n")}
+    fell = torch.zeros(robots, dtype=torch.bool)
+    with torch.no_grad():
+        for _ in range(round(seconds / POLICY_DT)):
+            env.between_steps()
+            _, info = env.step(net(env.observe()))
+            phase = env.mem["t"] - p.score_first_s
+            period = p.score_on_s + p.score_off_s
+            on = info["request"] > 0.5
+            hold = on & (torch.remainder(phase, period) >= p.score_on_s - p.hold_tail_s) & ~fell
+            off = ~on & ~fell
+            if bool(hold.any()):
+                q = env.plant.q
+                q_home = q.clone()
+                q_home[:, 7:] = env.contract.default_qpos
+                sums["supplied"] += float(info["shoulder_supplied_J"][hold].sum())
+                sums["copper"] += float(info["shoulder_copper_J"][hold].sum())
+                sums["gearbox"] += float(info["shoulder_gearbox_J"][hold].sum())
+                sums["height"] += float(arm_height_energy(env.model, q, q_home)[hold].sum())
+                sums["hold_n"] += int(hold.sum())
+            sums["off_W"] += float(info["supplied_W"][off].sum())
+            sums["off_n"] += int(off.sum())
+            fell |= env.fallen()
+    n, m = max(sums["hold_n"], 1), max(sums["off_n"], 1)
+    return {"shoulder_supplied_W_hold": sums["supplied"] / n / POLICY_DT,
+            "shoulder_copper_W_hold": sums["copper"] / n / POLICY_DT,
+            "shoulder_gearbox_W_hold": sums["gearbox"] / n / POLICY_DT,
+            "arm_height_J_hold": sums["height"] / n, "robot_supplied_W_request_off": sums["off_W"] / m,
+            "fell": int(fell.sum()), "robots": robots, "seconds": seconds, "joint": f"real joint {RSP}"}
+
+
+def score_arm(run: Path, chosen: dict, best: dict, rows: list, args) -> None:
+    from rl.arm.eval_mujoco import run as mujoco_run
+    it = chosen["iteration"]
+    print(f"run {run}")
+    print("in-run evaluations (update: hold error, raises of 10, falls with the arm settled home, its watts):  "
+          + "  ".join(f"{r['iteration']}: {r['Eval/hold_error_deg']:.1f} deg, {r['Eval/raises_completed']:.1f}, "
+                      f"{100 * r.get('Eval/fell_settled', r['Eval/fell_request_off']):.1f} %, "
+                      f"{r.get('Eval/watts_settled', r['Eval/watts_request_off']):.1f} W"
+                      for r in rows if "Eval/hold_error_deg" in r))
+    print(f"best in-run evaluation passing the stand guard: update {best['iteration']}.  Scoring update {it}: "
+          f"{chosen['Cost/executed_steps'] / 1e6:.2f} M environment steps, {chosen['hours']:.1f} h.", flush=True)
+    out = {"run": str(run), "update": it, "seeds": args.seeds, "robots": args.robots, "rows": {}}
+    for name, (policy, rule) in arm_policies(run, it).items():
+        per_seed = [arm_on_ph(policy, rule, args.robots, s, quiet=False, seconds=args.arm_seconds) for s in args.seeds]
+        mean = {k: sum(r[k] for r in per_seed) / len(per_seed) for k in per_seed[0] if k not in ("robots", "seconds")}
+        quiet = arm_on_ph(policy, rule, args.robots, args.seeds[0], quiet=True, seconds=args.arm_seconds)
+        row = {"pH": mean, "pH_per_seed": per_seed, "pH_quiet": quiet}
+        if not args.no_mujoco:
+            row["mujoco"] = {f"push {push:g}": mujoco_run(policy, args.arm_seconds, push=push, rule=rule)
+                             for push in (0.0, 0.3)}
+        if rule == "B" or rule is None and name.startswith("learner"):
+            row["energy_python_plant"] = arm_energy(policy, rule, args.energy_robots, args.energy_seconds)
+        out["rows"][name] = row
+        mj = row.get("mujoco", {})
+        print(f"  {name:28s} pH: fell {100 * mean['fell']:.1f} %, raises {mean['raises_completed']:.2f} of 10, hold "
+              f"error {mean['hold_error_deg']:.2f} deg, hold action {mean['hold_action']:+.3f}, {mean['watts']:.1f} W; "
+              f"quiet {quiet['hold_error_deg']:.2f} deg"
+              + "".join(f"; MuJoCo {k}: {v['raises_completed']:.0f} raises, {v['hold_error_deg']:.2f} deg"
+                        + (f", FELL at {v['fell_at_s']:.1f} s" if v["fell_at_s"] is not None else "")
+                        for k, v in mj.items()), flush=True)
+        if "energy_python_plant" in row:
+            e = row["energy_python_plant"]
+            print(f"  {'':28s} Python plant, holds: shoulder supplied {e['shoulder_supplied_W_hold']:.2f} W, copper "
+                  f"{e['shoulder_copper_W_hold']:.2f} W, gearbox {e['shoulder_gearbox_W_hold']:.3f} W, arm height "
+                  f"{e['arm_height_J_hold']:.2f} J; whole robot with no raise asked {e['robot_supplied_W_request_off']:.1f} W",
+                  flush=True)
+    path = Path(args.out) if args.out else REPO / "outputs" / "steps" / "A1" / "score.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(out, indent=1) + "\n")
+    print(f"-> {path}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("run", help="run name (outputs/kaggle/<name>) or the folder with metrics.jsonl")
@@ -177,6 +307,10 @@ def main():
     ap.add_argument("-B", "--robots", type=int, default=128)
     ap.add_argument("--no-mujoco", action="store_true")
     ap.add_argument("--threads", type=int, default=1)
+    ap.add_argument("--energy-robots", type=int, default=16, help="arm: robots of the Python plant's energy readout")
+    ap.add_argument("--energy-seconds", type=float, default=60.0)
+    ap.add_argument("--arm-seconds", type=float, default=60.0, help="arm: episode length of the scoring (10 requests)")
+    ap.add_argument("--out", default=None, help="arm: score.json's path (default outputs/steps/A1/score.json)")
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
 
@@ -191,6 +325,8 @@ def main():
         chosen = best
     if task == "walk":
         return score_walk(run, chosen, best, rows, args)
+    if task == "arm":
+        return score_arm(run, chosen, best, rows, args)
     it = chosen["iteration"]
     policy_file = run / f"deploy_{it}.bin"
     print(f"run {run}")

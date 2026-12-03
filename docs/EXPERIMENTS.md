@@ -42,7 +42,12 @@ when a package is finished.
   stepping in time with them, the inputs at 0 while standing.  In the stepping check a foot comes up (0.12 s, 2 of 4
   robots, weight 4); the learner did not step in a 30 min laptop run.  The firmware needs a walk agent with 77 inputs
   (drafted for Eric, K1_Deploy branch `walk-clock`).  Numbers: W5c.
-- **Next:** the 77 inputs in the evaluation, export and scoring, then a real run; longer windows (W4).  W1's standing
+- **A1 (3 Dec, laptop): the method scaled down to a known answer** after walking failed: raise the right arm to
+  horizontal on a request.  The derivative is right link by link, both plants compute the same cost, and with the
+  actions optimised directly over a 1 s window the gradient finds the hand-made answer (action -2.27 against -2.21)
+  by itself.  Laptop stages S5 and S6 and the Kaggle run: A1.
+- **Next:** A1's Kaggle run (after the user's yes), then A2 (weight shift) and A3 (leg lift).  For walking: the 77
+  inputs in the evaluation, export and scoring, then a real run; longer windows (W4).  W1's standing
   seeds 2 and 3 wait until the end (only Kaggle time, no code).
 - The planner (`mbrl/mpc`, packages 3-5 below) and PPO on pH are **comparison rows** now, not the thesis method.
 - Commands: tests `scripts/test_all.sh`; Kaggle runs are started by the user (`kaggle/run.sh`, commit and push
@@ -888,6 +893,79 @@ neither breaks nor blows up the derivative.  Not covered by this: repeated steps
   in the air 9 % of the window (0.8 s view: 3 %), the trunk 0.10 m forward with 1.8° of lean (0.8 s view: 5.8°), no
   fall, no hop.  The bar (0.1 s in 2 of 4 robots) is missed by its letter, 0.08 s at most: the short view gives
   shorter lifts.  So the learner's objective points to stepping; what is missing is training.
+
+### A1: arm raise, a known-answer test  **Laptop stages S0-S4 passed 3 Dec; S5, S6 below.**  Repeat: `steps/A1.sh check | answer | chain | tests | window | openloop | baselines | weights | null | laptop | launch | fetch | score`
+- **Why:** walking from scratch (W5-W5c) never stepped, and a failure there cannot tell a wrong derivative from a
+  hard task.  A1 scales the method down to a task whose answer is known before anything learns (the user's decision
+  of 2 Dec; design `docs/designs/a1_arm_raise_design.md`).  Then A2 (weight shift onto the left foot) and A3 (the
+  right-leg lift).
+- **The question:** the robot stands; while a 0/1 request is on it raises the right arm forward to horizontal and
+  holds it.  The right shoulder pitch's PD spring is soft (kp 3.95 N.m/rad) against 1.55 N.m of gravity at
+  horizontal, so the target "horizontal" sags about 21° (rule A), and the target "horizontal + 1.55 / kp" holds
+  (rule B, action -2.21).  Does the professor's formula find rule B's action by itself?
+- **What** (uncommitted on 3 Dec): Full Body `rl/arm/` (the task written once for both plants: request, reference
+  τ = 0.35 s, the stand's eleven smooth terms against one reference pose x_opt(t), `arm_track`, the scores; the C++
+  env, evaluation, hand rules, export 73 -> 22, MuJoCo check, video); `ph_k1/plant.py`'s energy book per joint;
+  `mbrl/grad/arm_env.py`, `warm.py` (the stand policy widened by one input with weight 0),
+  `train.py --task arm --init-from --arm-spreads --freeze-normalizer --strict --stop-guard --w-track`,
+  `arm_checks.py` (S0, S1, S3, S4, S6's weight, the bars), `score.py` (task arm), `kaggle/train_mb.py`
+  (`TASK=grad-arm`).
+- **Start:** `policies/grad-stand-v1c_80.pt` (grad-stand-v1c update 80, sha256
+  `65fe97de39521b6fd75917abcc2eb28dc54c437de352b83fbfb36a82f2902419`) and `steps/A1_spreads.json` (S0's widened
+  normaliser spreads for the right arm's inputs: without them the stand network falls on every raise, 8 of 8).
+- **Bars** (D9; `python -m mbrl.grad.arm_checks bars <stage>` checks them from the saved numbers):
+
+  | Stage | Bar | Result (3 Dec) |
+  |---|---|---|
+  | S0 the known answer | numbers written; reference <= 6 rad/s | rule A sags 20.6°; rule B holds at -2.212 (0.6° past horizontal); reference 4.36 rad/s; shoulder copper 4.60 W booked = 4.60 W predicted |
+  | S1 the derivative link by link | rel. error <= 1e-6; predicted zeros exactly 0; sign | pass: links <= 5.6e-8 (one zero crossing 4.8e-6, within the difference's own noise); learner = one graph exactly; the delay, slew and last-step zeros exact |
+  | S2 tests | the widened network = the stand policy; replay = one graph; both plants' terms within 1e-5 | pass: 0.0; 1e-8; worst term 5.4e-7 over a 1.2 s rule-B raise; holding torque = MuJoCo to 2e-5 N.m |
+  | S3 one window | the ankles' derivative not 0 after the request | pass: 2.8e-4 (the shoulder's 40x larger); the coil flux carries exactly nothing between control steps |
+  | S4 the actions optimised directly | at K = 50 within 0.11 of rule B (about 5°; set 3 Dec) | pass: -2.267 (0.055); K = 20: 0.123 (the window ends inside the raise); the old stand cost stops the arm 8-10° short |
+  | S5 the baseline rows | rule A 15-30° low, rule B within 5° | pass (3 seeds x 128 robots x 60 s, pushes and noise): start 90.1°, 9.1 % fell, 2.5 W; rule A 23.2°, 7.0 %, 4.9 W; rule B 2.64°, 9.3 of 10 raises, 5.7 %, 5.8 W |
+  | S6 the weight, a null run, 60 min of learning | raising robots' gradients 1-3 x the batch median; stand guard (arm settled home); the hold error falls | **missed**: weight w_track 4 (2.12 x); the null run and the learner both stopped by the guard at update 20 (falls 18.8 % and 26.6 % settled, start 4.7 %); the learner's hold error 90.1° → 52.6° (quiet: 39 % falls); the plain stand cost does the same (32.8 %) |
+  | S7 Kaggle (only after the user's yes) | hold within 5° of horizontal; stand guard (request off: falls <= start + 2 points, watts <= start + 10 %) | open |
+
+- **S6, first null run (3 Dec): two problems, both fixed by the user's decision of the same day.**
+  - *The learner's step was too large for fine-tuning.*  Every update moves the action targets by delta = 0.05
+    (RMS), whatever the gradient's size; grad-stand-v1c ran from 0.05 down to 0.01 and was at about 0.03 at update
+    80.  From update 80 with 16 robots, 5 updates raised the power with no raise asked from 2.58 W to 5.01 W (quiet:
+    1.14 to 1.61 W; the extra copper sits in the ankle and knee pitches) and the falls from 7.8 % to 18.8 %, with
+    w_track = 0.  The same 5 updates with the plain stand cost (`--arm-cost stand+track --w-track 0`, the control):
+    4.50 W, 9.4 %.  So the power comes from fine-tuning itself, not from the A1 cost.  With delta = 0.01: control
+    2.61 W / 1.6 % falls, A1 null 2.64 W / 6.3 % (start 2.55 W / 10.9 %, all time).  Decided: S6 runs with
+    `--delta 0.01`.
+  - *The guard counted lowering the arm.*  "Request off" includes the 1-2 s while the arm comes down; rule B (the
+    known answer) pays 4.4-4.7 W there against the start policy's 2.58 W.  Decided: the guard counts only the time
+    with no raise asked and the arm's reference back within 2° of home (`Eval/fell_settled`, `Eval/watts_settled`;
+    the old numbers stay logged as `Arm/request_off_*`).  Quiet, rule B: 0.96 W settled against 1.93 W request off.
+  - Also seen: with w_track = 0 the A1 cost still pulls the arm (its pose term follows the reference), so the "null
+    run" is a run without arm_track, not without an arm signal.  The request input's weight starts at 0 and the
+    robots with the request off (input 0) send it no gradient, so what the raising robots learn reaches every robot
+    through the shared weights first: after 5 updates the arm sits 2.8° forward with no request.
+- **S6 with both changes (3 Dec afternoon): missed.**  16 robots, 20 updates, start 4.7 % falls / 2.56 W settled:
+  plain stand cost (control) 32.8 % / 4.27 W; A1 cost with w_track 0 18.8 % / 3.58 W (arm 4.5° forward with no
+  request); A1 with w_track 4 26.6 % / 13.2 W, quiet 39 % falls, hold error 90.1° → 52.6° (action -0.94).  So
+  fine-tuning the stand policy with 16 robots breaks its push robustness with or without the arm task; delta 0.01
+  only delays it (0.005 action change per update instead of 0.015: Adam normalises its steps, lr stays 3e-4).  The
+  Kaggle stand run (1024 robots) kept standing from update 80 to its end.  The arm learns in the right direction
+  but the balance does not keep up (S3: ankles 40x smaller than the shoulder).  The guard's fall part is noisy:
+  the same policy evaluated twice gave 1.6 % and 7.8 %.  Logs: `outputs/steps/A1/*.log`, runs `logs/a1-*`.
+- **After S6 (3 Dec evening): the laptop cannot fine-tune the stand policy without losing push recovery.**
+  The in-run `ArmEval` shared torch's global generator with training (the world uses `torch.manual_seed`/`torch.rand`),
+  so each call met different pushes (one network: 7.8 % and 18.8 % settled falls); fixed: `ArmEval(same_pushes=True)`
+  = a fresh world per call + `torch.random.fork_rng` (old way: `--eval-moving-pushes`).  Fair scores
+  (`steps/A1.sh compare`, 3 x 128 robots, the same pushes; start 9.1 % falls) of the plain stand cost after 20
+  updates: lr 3e-4: 45.6 % (16 robots), 32.3 % (64); lr 6e-5: 29.2 % (64), and 16 robots 4.2 / 69.8 / 67.2 % for
+  seeds 1 / 2 / 3 (`GUARD=0`).  The Kaggle stand run (1024 robots, lr 3e-4 → 6e-5) stayed at 0-5.5 % for 150 updates.
+- **Findings so far** (numbers and figures: `outputs/steps/A1/`, written by the stages):
+  - The derivative between control steps lives in the mechanical state (angle, momentum), the delay line and the
+    contact bristles: the motor driver's one-step current loop chooses the volts so that every 1 ms step ends at the
+    demanded current, so the coil flux's co-state is exactly 0 while volts and torque stay below their limits.
+  - The shoulder's spring is under-damped: an action peaks in the angle 120 ms later and swings back after 300 ms, so
+    early in a window the derivative points the other way (a wind-up pays at the window's end).
+  - The two plants compute the same cost (worst term 5.4e-7); the joint speeds they report differ by up to 2.5e-3
+    rad/s while the arm swings (angles equal to 1e-16): not examined further.
 
 ### W6: kick
 - First the derivative through the ball contact (a check like W0).  The ball's 3x3 solve in the Python plant

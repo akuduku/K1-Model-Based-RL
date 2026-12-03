@@ -26,6 +26,8 @@ kaggle/run.sh overrides the settings below:
     TASK=grad-bench kaggle/run.sh HOURS=1                     # speed of gradients through the pH plant (mbrl.grad.bench)
     TASK=grad-stand kaggle/run.sh HOURS=6 RUN_NAME=grad-stand-v1            # the professor's formula, from scratch
     TASK=grad-walk kaggle/run.sh HOURS=6 RUN_NAME=grad-walk-v1              # the same, walking (W5: --task walk)
+    TASK=grad-arm kaggle/run.sh HOURS=6 RUN_NAME=grad-arm-v1                # A1: raise the right arm (--task arm),
+                                                                            # from grad-stand-v1c update 80
 
 The kick tasks: kick-plan runs `python -m mbrl.kick.plan` (CEM over the kick plan of mbrl/kick/controller.py, one
 search per ball speed in KICK_SPEEDS, through the walk policy WALK), kick-track runs `python -m mbrl.kick.train --plan
@@ -88,7 +90,9 @@ KICK_WANDB_PROJECT = "Akos pH Kick MBRL"
 MB_ROBOTS = 256                           # mb-*: world robots of the model-based learner (mbrl.mpc)
 MB_CANDIDATES = 8                         # mb-*: model copies per world robot
 MB_HORIZON = 5                            # mb-*: planner steps of 20 ms
-GRAD_ROBOTS = 0                           # grad-stand/-walk: robots of the gradient learner (mbrl.grad.train); 0 = as
+ARM_START = "policies/grad-stand-v1c_80.pt"   # grad-arm: the stand policy A1 starts from (widened by the request)
+ARM_SPREADS = "steps/A1_spreads.json"        # grad-arm: S0's normaliser spreads for the right arm's inputs
+GRAD_ROBOTS = 0                           # grad-stand/-walk/-arm: robots of the gradient learner (mbrl.grad.train); 0 = as
                                           # many as fit, measured on the GPU at the start
 GRAD_STEPS = 20                           # grad-stand/-walk: control steps per window
 GRAD_DEVICE = "cuda"                      # grad-stand/-walk: where the Python pH plant runs
@@ -112,7 +116,8 @@ TASK_DEFAULTS = {"stand": {"iterations": 3000, "video_every": 500, "video_every_
                  "mb-stand": {"iterations": 1000000, "video_every": 0, "video_every_min": 30.0},
                  "grad-bench": {"iterations": 0, "video_every": 0, "video_every_min": 0.0},
                  "grad-stand": {"iterations": 1000000, "video_every": 0, "video_every_min": 0.0},
-                 "grad-walk": {"iterations": 1000000, "video_every": 0, "video_every_min": 20.0}}   # with every evaluation
+                 "grad-walk": {"iterations": 1000000, "video_every": 0, "video_every_min": 20.0},   # with every evaluation
+                 "grad-arm": {"iterations": 1000000, "video_every": 0, "video_every_min": 20.0}}
 REPO = "https://github.com/akuduku/K1-Model-Based-RL.git"
 WORK = Path("/kaggle/working")
 SRC = Path("/tmp/mbrl")
@@ -205,7 +210,7 @@ def main():
     LOGS.mkdir(parents=True, exist_ok=True)
     if TASK not in TASK_DEFAULTS:
         raise SystemExit(f"TASK={TASK!r}: stand, getup, getup-plan, getup-track, getup-mbrl, kick-plan, kick-track, "
-                         "kick-mbrl, mb-stand, grad-bench, grad-stand or grad-walk")
+                         "kick-mbrl, mb-stand, grad-bench, grad-stand, grad-walk or grad-arm")
     d = TASK_DEFAULTS[TASK]
     run_name = RUN_NAME or (f"{TASK}-v1" if TASK.startswith(("getup-", "kick-", "mb-", "grad-")) else f"{TASK}-mb-v1")
     project = KICK_WANDB_PROJECT if TASK.startswith("kick-") else WANDB_PROJECT
@@ -330,6 +335,16 @@ def main():
             "--save-every-min", SAVE_EVERY_MIN, "--eval-every-min", 20, "--eval-robots", 64 if walk else 128,
             "--log-root", WORK / "runs", "--wandb-project", MB_WANDB_PROJECT, "--wandb-entity", WANDB_ENTITY,
             *(["--resume", RESUME] if RESUME else []), *TRAIN_ARGS.split()], "training")
+    elif TASK == "grad-arm":
+        # A1 (docs/designs/a1_arm_raise_design.md): the stand policy plus the request, the normaliser frozen; a failed
+        # export or evaluation ends the run (--strict); the stop guard compares standing with the start policy
+        go([py, "-u", "-m", "mbrl.grad.train", "--task", "arm", "--init-from", ARM_START, "--arm-spreads", ARM_SPREADS,
+            "--freeze-normalizer", "--strict", "--stop-guard", *(["--videos"] if video_every_min > 0 else []),
+            "--run-name", run_name, "--robots", GRAD_ROBOTS, "--steps", GRAD_STEPS,
+            "--device", GRAD_DEVICE, "--dtype", GRAD_DTYPE, "--minutes", f"{max(budget, 1):.1f}", "--delta-final", 0.01,
+            "--save-every-min", SAVE_EVERY_MIN, "--eval-every-min", 20, "--eval-robots", 64,
+            "--log-root", WORK / "runs", "--wandb-project", MB_WANDB_PROJECT, "--wandb-entity", WANDB_ENTITY,
+            *TRAIN_ARGS.split()], "training")
     elif TASK.startswith("mb-"):
         # the model-based learner: plan in the pH model, learn policy and value; resume = a checkpoint path in the repo
         go([py, "-m", "mbrl.mpc.train", TASK[3:], "--run-name", run_name, "--robots", MB_ROBOTS,
