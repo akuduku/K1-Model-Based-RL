@@ -144,8 +144,8 @@ case "${1:-}" in
         cd "$REPO"
         W=${W:-$(chosen_w)}
         # fine-tuning settings (laptop S6/control, 3 Dec): small steps from the start (delta 0.01, lr 6e-5, no shrinking),
-        # and 256 evaluation robots so the stand guard's 2 points are about 5 robots, not 1
-        KAGGLE_ARGS=${KAGGLE_ARGS:-"--delta 0.01 --lr 6e-5 --eval-robots 256"}
+        # and 256 evaluation robots every 40 min (about 8 min each on the CPU) so the stand guard's 2 points are about 5 robots
+        KAGGLE_ARGS=${KAGGLE_ARGS:-"--delta 0.01 --lr 6e-5 --eval-robots 256 --eval-every-min 40"}
         if [ "${2:-}" = "--yes" ]; then
             KERNEL_SLUG=$SLUG TASK=grad-arm kaggle/run.sh HOURS=${HOURS:-6} RUN_NAME=$NAME TRAIN_ARGS="--seed 1 --w-track $W $KAGGLE_ARGS"
             echo "started.  When it has ended: steps/A1.sh fetch && steps/A1.sh score"
