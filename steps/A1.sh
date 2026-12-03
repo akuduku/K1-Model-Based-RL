@@ -143,14 +143,17 @@ case "${1:-}" in
     launch)
         cd "$REPO"
         W=${W:-$(chosen_w)}
+        # fine-tuning settings (laptop S6/control, 3 Dec): small steps from the start (delta 0.01, lr 6e-5, no shrinking),
+        # and 256 evaluation robots so the stand guard's 2 points are about 5 robots, not 1
+        KAGGLE_ARGS=${KAGGLE_ARGS:-"--delta 0.01 --lr 6e-5 --eval-robots 256"}
         if [ "${2:-}" = "--yes" ]; then
-            KERNEL_SLUG=$SLUG TASK=grad-arm kaggle/run.sh HOURS=${HOURS:-6} RUN_NAME=$NAME TRAIN_ARGS="--seed 1 --w-track $W"
+            KERNEL_SLUG=$SLUG TASK=grad-arm kaggle/run.sh HOURS=${HOURS:-6} RUN_NAME=$NAME TRAIN_ARGS="--seed 1 --w-track $W $KAGGLE_ARGS"
             echo "started.  When it has ended: steps/A1.sh fetch && steps/A1.sh score"
         else
             echo "This would start a ${HOURS:-6} h Kaggle GPU run '$NAME' (A1 from grad-stand-v1c update 80, seed 1, w_track $W) on kernel $SLUG."
             echo "Nothing was started.  To start it: steps/A1.sh launch --yes"
             DRY_RUN=1 KERNEL_SLUG=$SLUG TASK=grad-arm kaggle/run.sh HOURS=${HOURS:-6} RUN_NAME=$NAME \
-                TRAIN_ARGS="--seed 1 --w-track $W" | tail -n 8
+                TRAIN_ARGS="--seed 1 --w-track $W $KAGGLE_ARGS" | tail -n 8
         fi
         ;;
     fetch)
