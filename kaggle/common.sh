@@ -13,10 +13,11 @@ KAGGLE_USER=${KAGGLE_USER:-$("$KAGGLE" config view | sed -n 's/^- username: //p'
 # TASK=grad-bench: speed of gradients through the Python pH plant, GPU against CPU (mbrl.grad.bench)
 # TASK=grad-stand: the professor's formula on standing, from scratch (mbrl.grad.train)
 # TASK=grad-walk: the same on walking (mbrl.grad.train --task walk, roadmap W5)
+# TASK=grad-arm: A1, raise the right arm from the stand policy (mbrl.grad.train --task arm, steps/A1.sh launch)
 TASK=${TASK:-stand}
 case "$TASK" in
-    stand|getup|getup-plan|getup-track|getup-mbrl|kick-plan|kick-track|kick-mbrl|mb-stand|grad-bench|grad-stand|grad-walk) SCRIPT=train_mb.py; DEFAULT_SLUG=mbrl-k1-$TASK; DEFAULT_TIMEOUT=39600 ;;   # 11 h = SESSION_HOURS
-    *) echo "TASK=$TASK: use stand, getup, getup-plan, getup-track, getup-mbrl, kick-plan, kick-track, kick-mbrl, mb-stand, grad-bench, grad-stand or grad-walk" >&2; exit 1 ;;
+    stand|getup|getup-plan|getup-track|getup-mbrl|kick-plan|kick-track|kick-mbrl|mb-stand|grad-bench|grad-stand|grad-walk|grad-arm) SCRIPT=train_mb.py; DEFAULT_SLUG=mbrl-k1-$TASK; DEFAULT_TIMEOUT=39600 ;;   # 11 h = SESSION_HOURS
+    *) echo "TASK=$TASK: use stand, getup, getup-plan, getup-track, getup-mbrl, kick-plan, kick-track, kick-mbrl, mb-stand, grad-bench, grad-stand, grad-walk or grad-arm" >&2; exit 1 ;;
 esac
 KERNEL_SLUG=${KERNEL_SLUG:-$DEFAULT_SLUG}
 KERNEL="$KAGGLE_USER/$KERNEL_SLUG"
