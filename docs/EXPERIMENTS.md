@@ -958,6 +958,18 @@ neither breaks nor blows up the derivative.  Not covered by this: repeated steps
   (`steps/A1.sh compare`, 3 x 128 robots, the same pushes; start 9.1 % falls) of the plain stand cost after 20
   updates: lr 3e-4: 45.6 % (16 robots), 32.3 % (64); lr 6e-5: 29.2 % (64), and 16 robots 4.2 / 69.8 / 67.2 % for
   seeds 1 / 2 / 3 (`GUARD=0`).  The Kaggle stand run (1024 robots, lr 3e-4 → 6e-5) stayed at 0-5.5 % for 150 updates.
+- **S7, the cloud run `grad-arm-v1` (Kaggle T4, 1024 robots, arm task, delta 0.01 / lr 6e-5, w_track 4; commit
+  0eff080): stopped by the stand guard at update 20 (82 min of training, 0.41 M steps)**, by the in-run evaluation
+  (256 robots): falls with the arm home 3.5 → 6.2 %, power with the arm home 2.52 → 8.95 W.  Scored afterwards on its
+  last network (`steps/A1.sh compare` protocol, fixed before the result; `outputs/steps/A1/compare/grad-arm-v1.json`):
+  falls 8.3 % (start 9.1 %), 5.2 % with the arm home (start 6.5 %), hold error 65.0° (start 90.1°; bar 5°), 0 raises
+  of 10 completed, 9.38 W (start 2.54 W).  Quiet world: 0 % falls, but 1.15 → 5.41 W.  Training windows: no fall;
+  coil heat 2.5 → 7.6 W.
+  Reading: with 1024 robots the balance holds (no worse than the start, against 4-70 % for the laptop runs), so batch
+  noise was the main cause of the laptop collapse; the guard's fall trip came from one 256-robot world.  What failed:
+  the arm moves slowly (90 → 65° in 20 updates) and the power rises 3.7x, mostly coil heat.  In the cost, while a
+  raise is asked, a 65° error costs about 5 per second (4 per rad²), the extra 5 W of coil heat about 0.03 per second
+  (0.005 per watt).  Open: more updates with the guard's power limit relaxed or the copper weight raised (not run).
 - **Findings so far** (numbers and figures: `outputs/steps/A1/`, written by the stages):
   - The derivative between control steps lives in the mechanical state (angle, momentum), the delay line and the
     contact bristles: the motor driver's one-step current loop chooses the volts so that every 1 ms step ends at the
@@ -967,13 +979,33 @@ neither breaks nor blows up the derivative.  Not covered by this: repeated steps
   - The two plants compute the same cost (worst term 5.4e-7); the joint speeds they report differ by up to 2.5e-3
     rad/s while the arm swings (angles equal to 1e-16): not examined further.
 
-### W6: kick
+### W6: kick  (planned for the gradient method; that method was dropped on 4 Dec 2026, see M1)
 - First the derivative through the ball contact (a check like W0).  The ball's 3x3 solve in the Python plant
   (`torch.linalg.inv` in `ph_k1/plant.py`) must go through `ph_k1/solve.py`, or the T4 fails on it.
 - `mbrl/grad/kick_env.py` from `Full Body/rl/kick/env.py`: kick from standing first, then walk and kick; every stage
   starts from this method's own previous stage.
 - The kick's reward comes late (speed and direction of the ball after the foot hit it): longer windows and the
   learned value of W3.  This is the hardest case for the method; a negative result is possible and is reported.
+
+### M1: PPO walk on the pH plant only (model-based RL)  **Built 4 Dec on the laptop; no Kaggle run yet.**  Repeat: `steps/M1.sh check | smoke | speed | launch | fetch | score`
+- The method since 4 Dec 2026: the network learns only from the pH plant's experience, by trial and error (PPO);
+  v = F_w(y) through the joint targets, the PD law and the current loop of the robot's command path; the team's
+  walk rewards (Full Body `rl/walk/task.py`). Design: Offline notes `rl_policy_briefs/mbrl_ph/walk_kaggle/
+  walk_ph_first_run.md`; Journal step 20.
+- Run `walk-ph-v1` (W&B "Akos pH Walk"), from scratch: session 1 stand stage (`WALK_COMMAND_SCALE=0`, rule 2), later
+  sessions resume with 0.5, then 1.0 (rule 3, a reported curriculum). PPO as the team's `k1_skill_ppo_cfg`
+  (512-256-128, entropy 0.01, init std 1.0, 24 x 5 x 4, KL 0.01) with their mirror augmentation.
+- Different from the team's training, reported: rewards re-computed on pH quantities (task.py lists the
+  differences); no randomization of mass, centre of mass, ground softness, friction per foot; linear pushes only.
+- Pass mark (`rl/walk/evaluate.py`, six commands with pushes and noise): <= 5 % falls per command, <= 0.15 m/s speed
+  error on the walking commands; walk_v9 there: 0 %, 0.05-0.10 m/s.
+- Budget: 27 Kaggle GPU hours on 4 Dec. First a 20-minute speed test (`steps/M1.sh speed`): steps per second and GPU
+  memory decide go/no-go (the pH stand PPO ran about 11.7 k steps/s on a T4).
+- Laptop, 4 Dec: tests 49 passed (mirror equal to the team's functions, NaN guard, curriculum round trip, energy
+  book); smoke run trains, saves, exports, resumes, writes video, Hamiltonian figure and evaluation. The energy book
+  leaves 2 % of the supplied power unbooked for smooth motion and up to 34 % for random targets every 20 ms (the
+  random starting policy: 113 of 342 W); always a loss, never a gain.
+- Results: (after each session)
 
 ## Older packages for the comparison rows (PPO on pH and the planner)
 

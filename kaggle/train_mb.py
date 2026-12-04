@@ -28,6 +28,9 @@ kaggle/run.sh overrides the settings below:
     TASK=grad-walk kaggle/run.sh HOURS=6 RUN_NAME=grad-walk-v1              # the same, walking (W5: --task walk)
     TASK=grad-arm kaggle/run.sh HOURS=6 RUN_NAME=grad-arm-v1                # A1: raise the right arm (--task arm),
                                                                             # from grad-stand-v1c update 80
+    TASK=walk kaggle/run.sh HOURS=0.33 RUN_NAME=walk-ph-speed               # model-based RL (step 20): PPO walk on
+    TASK=walk kaggle/run.sh RUN_NAME=walk-ph-v1 WALK_COMMAND_SCALE=0        # the pH plant from scratch (Full Body
+    TASK=walk kaggle/run.sh RUN_NAME=walk-ph-v1b RESUME=walk-ph-v1 WALK_COMMAND_SCALE=0.5   # rl/walk/train.py)
 
 The kick tasks: kick-plan runs `python -m mbrl.kick.plan` (CEM over the kick plan of mbrl/kick/controller.py, one
 search per ball speed in KICK_SPEEDS, through the walk policy WALK), kick-track runs `python -m mbrl.kick.train --plan
@@ -85,6 +88,9 @@ KICK_PLAN = "plans/kick-v1.pt"            # kick-track: the library (committed i
 KICK_PLAN_INIT = False
 KICK_FIT = ""                             # a fit made on the standard robot model, or "" (fits/getup-both-v1.json
                                           # was made on the older hand model: not for the kick)
+WALK_COMMAND_SCALE = -1.0                 # walk: x the team's command ranges (0 = stand); -1 = not given (a fresh
+                                          # run starts at 0, a resumed one keeps its checkpoint's value)
+WALK_WANDB_PROJECT = "Akos pH Walk"       # walk: W&B project
 WALK = "policies/walk_teacher.pt"         # the walk policy the kick plan acts through (TorchScript, 75 -> 22)
 KICK_WANDB_PROJECT = "Akos pH Kick MBRL"
 MB_ROBOTS = 256                           # mb-*: world robots of the model-based learner (mbrl.mpc)
@@ -117,7 +123,8 @@ TASK_DEFAULTS = {"stand": {"iterations": 3000, "video_every": 500, "video_every_
                  "grad-bench": {"iterations": 0, "video_every": 0, "video_every_min": 0.0},
                  "grad-stand": {"iterations": 1000000, "video_every": 0, "video_every_min": 0.0},
                  "grad-walk": {"iterations": 1000000, "video_every": 0, "video_every_min": 20.0},   # with every evaluation
-                 "grad-arm": {"iterations": 1000000, "video_every": 0, "video_every_min": 20.0}}
+                 "grad-arm": {"iterations": 1000000, "video_every": 0, "video_every_min": 20.0},
+                 "walk": {"iterations": 1000000, "video_every": 0, "video_every_min": 30.0}}       # by time
 REPO = "https://github.com/akuduku/K1-Model-Based-RL.git"
 WORK = Path("/kaggle/working")
 SRC = Path("/tmp/mbrl")
@@ -210,16 +217,18 @@ def main():
     LOGS.mkdir(parents=True, exist_ok=True)
     if TASK not in TASK_DEFAULTS:
         raise SystemExit(f"TASK={TASK!r}: stand, getup, getup-plan, getup-track, getup-mbrl, kick-plan, kick-track, "
-                         "kick-mbrl, mb-stand, grad-bench, grad-stand, grad-walk or grad-arm")
+                         "kick-mbrl, mb-stand, grad-bench, grad-stand, grad-walk, grad-arm or walk")
     d = TASK_DEFAULTS[TASK]
-    run_name = RUN_NAME or (f"{TASK}-v1" if TASK.startswith(("getup-", "kick-", "mb-", "grad-")) else f"{TASK}-mb-v1")
-    project = KICK_WANDB_PROJECT if TASK.startswith("kick-") else WANDB_PROJECT
+    run_name = RUN_NAME or (f"{TASK}-v1" if TASK.startswith(("getup-", "kick-", "mb-", "grad-")) else
+                            "walk-ph-v1" if TASK == "walk" else f"{TASK}-mb-v1")
+    project = (KICK_WANDB_PROJECT if TASK.startswith("kick-") else WALK_WANDB_PROJECT if TASK == "walk"
+               else WANDB_PROJECT)
     iterations = ITERATIONS or d["iterations"]
     video_every = d["video_every"] if VIDEO_EVERY < 0 else VIDEO_EVERY
     video_every_min = d["video_every_min"] if VIDEO_EVERY_MIN < 0 else VIDEO_EVERY_MIN
     settings = {k: globals()[k] for k in ("TASK", "BRANCH", "FIT", "RESIDUAL", "MODE", "NUM_ENVS", "HOURS", "SAVE_EVERY",
                                           "SAVE_EVERY_MIN", "WANDB_ENTITY", "WANDB_PROJECT", "TRAIN_ARGS", "RESUME",
-                                          "SESSION_HOURS", "MARGIN_MINUTES")}
+                                          "SESSION_HOURS", "MARGIN_MINUTES", "WALK_COMMAND_SCALE")}
     settings.update(run_name=run_name, iterations=iterations, video_every=video_every, video_every_min=video_every_min)
     log(json.dumps(settings))
     log(f"network: github {'ok' if reachable('github.com') else 'NO'}, pypi {'ok' if reachable('pypi.org') else 'NO'}")
@@ -254,6 +263,8 @@ def main():
     if code:
         raise SystemExit("setup or GPU tests failed (logs/setup.log): not training on a plant that disagrees with "
                          "its reference")
+    run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], "install.log", check=False)
+    log(f"setup (clone, packages, CUDA plant build, GPU tests) took {(time.time() - KERNEL_START) / 60:.1f} min")
 
     # videos only with a GL backend that rendered in a child process (else the training runs without videos)
     gl = render_backend(py)
@@ -313,6 +324,13 @@ def main():
         if code:
             raise SystemExit(f"{what} failed (exit code {code}), see logs/train.log")
 
+    if TASK == "walk":
+        # model-based RL (Journal step 20): PPO on the pH plant only, from scratch; no fitted model, no residual
+        scale = ["--command-scale", WALK_COMMAND_SCALE] if WALK_COMMAND_SCALE >= 0 else []
+        go([py, "external/full-body/rl/walk/train.py", *harness(run_name, budget), *scale, *TRAIN_ARGS.split()],
+           "training")
+        log("done")
+        return
     if TASK == "grad-bench":
         # how fast is a gradient through the Python pH plant on the T4 (16 Nov on the kernel's CPU, 2 threads, float32:
         # 64 robots 24 and 256 robots 38 robot-control-steps per second)
