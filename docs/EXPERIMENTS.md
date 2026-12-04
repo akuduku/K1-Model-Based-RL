@@ -1031,6 +1031,23 @@ neither breaks nor blows up the derivative.  Not covered by this: repeated steps
 
 ## Older packages for the comparison rows (PPO on pH and the planner)
 
+### M0: plain PPO walk in MuJoCo (the model-free reference)  **Built 4 Dec; Kaggle check pending.**  Repeat: `TASK=mujoco-walk kaggle/run.sh ...`
+- The reference for M1: the team's own walk training, unchanged: k1_sprint `train.py` (Eric Plass's walk task, the
+  same agent contract as the pH walk), physics through rl_core's mjlab adapter (MuJoCo-Warp). `--variant base` = the
+  task walk_v9 was trained on, the variant the pH walk task copies. From scratch (no `--init`), 4096 robots.
+- Code: private snapshots on GitHub, unchanged: `akuduku/k1-sprint` (k1_sprint 06e1181, 29 Oct) and
+  `akuduku/k1-rl-core` (rl_core main be58f91, 31 Oct); the kernel clones them with the k1-secrets token. Packages:
+  k1_sprint's `requirements.lock` (torch 2.12.1+cu126, mujoco 3.11.0, warp 1.17.0, mjlab 1.6.0, rsl-rl 5.5.0) in a
+  Python 3.13 venv.
+- Motors: rl_core main has no `datasheet3` (that is on the team's branch `tim-k1-training`); k1_sprint trains with
+  the earlier motor table, which is the pH plant's `k1_skill_cfg` profile (`PH_K1_MOTOR_PROFILE=k1_skill_cfg`).
+- W&B project "Akos K1 Walk PPO": every TensorBoard scalar of rsl-rl at its iteration, `Grad/*` (actor and critic
+  gradient norms before clipping, share of clipped minibatches), weight and gradient histograms every 100 updates,
+  a video of the current policy every 60 min and of the final one (`rl_core.eval.record`), the final policy, model
+  and configs as an artifact. Kernel: `kaggle/train_mujoco.py` (the wrapper `WRAPPER` runs train.py unchanged).
+- Not the published Walking Motion repo (humanoid-walk, Genesis): its core library `genesis_core` is no longer on
+  Gitea, and the team lists it among the earlier skills.
+
 ### Package 6: walking, both arms (medium + ~7 h of Kaggle per run)
 - Do: `Full Body/rl/walk/{env,train,evaluate}.py`: Eric's walk task and rewards on the pH plant, ported from
   `RL_Core/rl_core/envs/k1_skill.py` and `k1_skill_cfg.py` as `rl/kick/env.py` was ported from k1_kick; the contract

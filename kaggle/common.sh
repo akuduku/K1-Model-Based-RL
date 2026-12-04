@@ -15,10 +15,12 @@ KAGGLE_USER=${KAGGLE_USER:-$("$KAGGLE" config view | sed -n 's/^- username: //p'
 # TASK=grad-walk: the same on walking (mbrl.grad.train --task walk, roadmap W5)
 # TASK=grad-arm: A1, raise the right arm from the stand policy (mbrl.grad.train --task arm, steps/A1.sh launch)
 # TASK=walk: model-based RL, PPO walk on the pH plant from scratch (Full Body rl/walk/train.py, Journal step 20)
+# TASK=mujoco-walk: the model-free reference, plain PPO on the team's MuJoCo walk (k1_sprint), kaggle/train_mujoco.py
 TASK=${TASK:-stand}
 case "$TASK" in
     stand|getup|getup-plan|getup-track|getup-mbrl|kick-plan|kick-track|kick-mbrl|mb-stand|grad-bench|grad-stand|grad-walk|grad-arm|walk) SCRIPT=train_mb.py; DEFAULT_SLUG=mbrl-k1-$TASK; DEFAULT_TIMEOUT=39600 ;;   # 11 h = SESSION_HOURS
-    *) echo "TASK=$TASK: use stand, getup, getup-plan, getup-track, getup-mbrl, kick-plan, kick-track, kick-mbrl, mb-stand, grad-bench, grad-stand, grad-walk, grad-arm or walk" >&2; exit 1 ;;
+    mujoco-walk) SCRIPT=train_mujoco.py; DEFAULT_SLUG=k1-mujoco-walk; DEFAULT_TIMEOUT=39600 ;;   # 11 h; MINUTES = 600 of training
+    *) echo "TASK=$TASK: use stand, getup, getup-plan, getup-track, getup-mbrl, kick-plan, kick-track, kick-mbrl, mb-stand, grad-bench, grad-stand, grad-walk, grad-arm, walk or mujoco-walk" >&2; exit 1 ;;
 esac
 KERNEL_SLUG=${KERNEL_SLUG:-$DEFAULT_SLUG}
 KERNEL="$KAGGLE_USER/$KERNEL_SLUG"
