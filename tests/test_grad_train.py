@@ -12,6 +12,12 @@ import torch
 from mbrl.grad import train
 from mbrl.mpc.nets import MLP
 
+from ph_k1 import servo  # noqa: E402  (mbrl puts Full Body on the path)
+
+# numbers recorded on the motor profile k1_skill_cfg (before 4 Dec 2026): repeat them with that profile
+RECORDED_PROFILE = pytest.mark.skipif(servo.PROFILE != "k1_skill_cfg", reason="recorded with the motor profile "
+                                      "k1_skill_cfg: run with PH_K1_MOTOR_PROFILE=k1_skill_cfg")
+
 torch.set_num_threads(1)
 
 
@@ -107,6 +113,7 @@ def test_the_curriculum_survives_a_resume(monkeypatch, tmp_path):
     assert torch.load(tmp_path / "b" / "model_2.pt", weights_only=False)["infos"]["command_scale"] == 0.6
 
 
+@RECORDED_PROFILE
 def test_walking_is_unchanged_without_the_stand_in(monkeypatch, tmp_path):
     """The numbers of 2 updates of walking (3 robots, window 3, seed 3), recorded with the trainer of W5 (19 Nov 2026,
     commit 7b0e185): --air-time-smooth 0 (the default) repeats W5."""
@@ -198,6 +205,7 @@ def test_stand_only_walk_requests_nothing_and_evaluates_the_stand(monkeypatch, t
     assert evaluator[0].commands == ((0.0, 0.0, 0.0),) and evaluator[0].seconds == 20.0
 
 
+@RECORDED_PROFILE
 def test_standing_is_unchanged_by_walking(monkeypatch, tmp_path):
     """The numbers of 2 updates of standing (4 robots, window 4, seed 3, learned term-2 weights), recorded with the
     trainer as it was before walking was added (19 Nov 2026, commit e91df64)."""

@@ -1012,7 +1012,21 @@ neither breaks nor blows up the derivative.  Not covered by this: repeated steps
   setup's small solve (2 robots, float64) worked. The CPU fallback of `ph_k1/solve.py` existed but was only switched
   on by the gradient learner. Fix (Full Body): `solve()` switches to the CPU by itself after a failed GPU solve, and
   the setup's GPU tests now step WalkEnv with the energy book and the evaluation on 512 robots
-  (`rl/walk/tests/test_walk_gpu.py`), so this fails in setup, not in training. Try 3: open.
+  (`rl/walk/tests/test_walk_gpu.py`), so this fails in setup, not in training. Try 3 (14:55, motor profile
+  k1_skill_cfg): setup 16.4 min, the GPU solve fell back to the CPU as intended, 93 updates in 23 min:
+  10,100 steps/s (collection 8.6 s + learning 1.1 s per update of 98 k steps), GPU memory 1.4 of 15 GB, no
+  non-finite robot. Learning: the episode first grew (14 -> 49 steps) and then shrank to 13 steps (0.27 s), while the
+  mean reward rose from -4.6 to -1.9: with net negative rewards per step an early fall pays (to check before
+  session 1). Budget at this speed: about 370 M steps per 11 h session; about 0.85 B steps for the 25.6 h left.
+- Motor profile changed 4 Dec (before session 1): the pH plant and the MuJoCo set-up used the team's previous
+  training config (k1_skill_cfg); since 4 Dec both use its current motor profile datasheet3
+  (`Full Body/ph_k1/servo.py`, numbers from the team's description k1_motor_model.md; the source commit rl_core
+  5611de2 was not reachable). Peak torque hip pitch 68 -> 30, hip roll 76 -> 57, hip yaw and ankles 38.3 -> 30,
+  knee 112 -> 96 N m; knee points 2-8 -> 9.5-14 rad/s; leg armatures smaller; ankle kd 5.625/3.007 -> 3.072/1.115;
+  delay 10-70 -> 5-40 ms; ground friction per robot 0.3-2.0 (WalkEnv). Not modelled: backlash, the braking clamp.
+  `PH_K1_MOTOR_PROFILE=k1_skill_cfg` repeats every earlier run (the recorded W5 numbers match bit for bit).
+  Physics checks: 8/9 pass; drop misses its bar (residual 5.6 % of the dissipated energy at h = 0.5 ms, bar 5 %;
+  k1_skill_cfg 3.0 %), first-order convergence holds (ratio 0.53). The table is on the course site, chapter 12.
 - Results: (after each session)
 
 ## Older packages for the comparison rows (PPO on pH and the planner)

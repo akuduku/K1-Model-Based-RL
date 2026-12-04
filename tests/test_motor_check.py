@@ -42,7 +42,8 @@ def test_small_step_same_in_both(mot):
 
 def test_large_step_coil_lags(mot):
     """A 40 N m knee step: MuJoCo has it at once. The pH coil at full voltage rises towards the stall torque,
-    tau_stall (1 - exp(-t / (L/R))), so 40 N m take -L/R ln(1 - 40 / tau_stall) (~18 ms with L/R = 50 ms)."""
+    tau_stall (1 - exp(-t / (L/R))), so 40 N m take -L/R ln(1 - 40 / tau_stall) (~18 ms with L/R = 50 ms and the
+    k1_skill_cfg knee's 134 N m unclipped stall; ~6 ms with datasheet3's 367 N m, so at 10 ms it is already 40)."""
     run = still_run(0.5)
     mj = mujoco_torque(run, mot, 0.0)
     _, _, ph = ph_torque(run, mot, [0.0, 0.0], [0.05, 0.002], keep=True)
@@ -50,7 +51,7 @@ def test_large_step_coil_lags(mot):
     rise = -0.05 * np.log(1 - 40.0 / stall)
     i10 = np.searchsorted(run.t, T_STEP + 0.01)
     assert mj[i10, KNEE] == pytest.approx(40.0)
-    assert ph[0, i10, KNEE] == pytest.approx(stall * (1 - np.exp(-0.01 / 0.05)), rel=0.15)
+    assert ph[0, i10, KNEE] == pytest.approx(min(40.0, stall * (1 - np.exp(-0.01 / 0.05))), rel=0.15)
     assert ph[1, i10, KNEE] == pytest.approx(40.0, rel=0.02)          # short L/R: almost at once
     after = np.searchsorted(run.t, T_STEP + rise + 0.006)
     assert ph[0, after, KNEE] == pytest.approx(40.0, rel=0.02)
