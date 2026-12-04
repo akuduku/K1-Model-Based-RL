@@ -1005,6 +1005,14 @@ neither breaks nor blows up the derivative.  Not covered by this: repeated steps
   book); smoke run trains, saves, exports, resumes, writes video, Hamiltonian figure and evaluation. The energy book
   leaves 2 % of the supplied power unbooked for smooth motion and up to 34 % for random targets every 20 ms (the
   random starting policy: 113 of 342 W); always a loss, never a gain.
+- Speed test `walk-ph-speed` (Kaggle T4, 4 Dec): try 1 (14:06) cancelled after 22 min before training, no log kept
+  by Kaggle, cause unknown (not the code: the same command runs on the laptop). Try 2 (14:34): setup 16.1 min
+  (CUDA build 3.2 min, GPU tests 6.7 + 5.3 min), then a crash in the first policy step: the energy book's batched
+  solve (4096 robots, float32) raised `CUBLAS_STATUS_NOT_INITIALIZED` on the T4 (torch 2.11+cu130), although the
+  setup's small solve (2 robots, float64) worked. The CPU fallback of `ph_k1/solve.py` existed but was only switched
+  on by the gradient learner. Fix (Full Body): `solve()` switches to the CPU by itself after a failed GPU solve, and
+  the setup's GPU tests now step WalkEnv with the energy book and the evaluation on 512 robots
+  (`rl/walk/tests/test_walk_gpu.py`), so this fails in setup, not in training. Try 3: open.
 - Results: (after each session)
 
 ## Older packages for the comparison rows (PPO on pH and the planner)
