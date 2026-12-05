@@ -126,8 +126,12 @@ TASK_DEFAULTS = {"stand": {"iterations": 3000, "video_every": 500, "video_every_
                  "grad-walk": {"iterations": 1000000, "video_every": 0, "video_every_min": 20.0},   # with every evaluation
                  "grad-arm": {"iterations": 1000000, "video_every": 0, "video_every_min": 20.0},
                  "walk": {"iterations": 1000000, "video_every": 0, "video_every_min": 30.0}}       # by time
+for _k, _v in list(os.environ.items()):  # outside Kaggle (runpod/start.sh): MBRL_SET_<NAME>=<value> sets a setting
+    if _k.startswith("MBRL_SET_") and _k[9:].isupper() and _k[9:] in globals():
+        _old = globals()[_k[9:]]
+        globals()[_k[9:]] = (_v.lower() in ("1", "true", "yes")) if isinstance(_old, bool) else type(_old)(_v)
 REPO = "https://github.com/akuduku/K1-Model-Based-RL.git"
-WORK = Path("/kaggle/working")
+WORK = Path(os.environ.get("MBRL_WORK", "/kaggle/working"))
 SRC = Path("/tmp/mbrl")
 LOGS = WORK / "logs"
 
@@ -234,6 +238,8 @@ def main():
     log(json.dumps(settings))
     log(f"network: github {'ok' if reachable('github.com') else 'NO'}, pypi {'ok' if reachable('pypi.org') else 'NO'}")
     github, wandb_key = secret("GITHUB_TOKEN"), secret("WANDB_API_KEY")
+    if not github and os.environ.get("MBRL_PUBLIC_REPOS"):  # both repos are public: clone without a token
+        github = "none"
     missing = [n for n, v in (("GITHUB_TOKEN", github), ("WANDB_API_KEY", wandb_key)) if not v]
     if missing:
         raise SystemExit("secrets missing: " + ", ".join(missing) + " (private dataset <user>/k1-secrets: run "
@@ -429,5 +435,33 @@ def main():
     log("done")
 
 
+def runpod_end():
+    """On a Runpod pod: the whole output folder -> W&B artifact <run>-output, then the pod deletes itself (also after
+    a crash), so it stops billing.  MBRL_KEEP_POD=1 keeps it (debugging)."""
+    name = RUN_NAME or f"{TASK}-run"
+    try:
+        import wandb
+        r = wandb.init(project=WALK_WANDB_PROJECT if TASK == "walk" else WANDB_PROJECT, entity=WANDB_ENTITY,
+                       name=f"{name}-output", job_type="output")
+        art = wandb.Artifact(f"{name}-output", type="output")
+        art.add_dir(str(WORK))
+        r.log_artifact(art).wait()
+        r.finish()
+        log(f"output uploaded: W&B artifact {name}-output")
+    except Exception as exc:
+        log(f"output upload FAILED: {exc!r}")
+    if os.environ.get("MBRL_KEEP_POD") == "1":
+        return
+    pod = os.environ["RUNPOD_POD_ID"]
+    for cmd in (["runpodctl", "remove", "pod", pod], ["runpodctl", "pod", "delete", pod]):
+        log("$ " + " ".join(cmd))
+        if subprocess.run(cmd).returncode == 0:
+            break
+
+
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        if os.environ.get("RUNPOD_POD_ID"):
+            runpod_end()
