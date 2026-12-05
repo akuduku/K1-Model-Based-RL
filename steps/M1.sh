@@ -59,12 +59,12 @@ case "${1:-}" in
         resume=()
         [ -n "${RESUME:-}" ] && resume=("RESUME=$RESUME")
         if [ "${2:-}" = "--yes" ]; then
-            KERNEL_SLUG=$SLUG TASK=walk kaggle/run.sh RUN_NAME="$NAME" WALK_COMMAND_SCALE="$SCALE" "${resume[@]}"
+            KERNEL_SLUG=$SLUG TASK=walk kaggle/run.sh RUN_NAME="$NAME" WALK_COMMAND_SCALE="$SCALE" MOTOR_PROFILE="${PROFILE:-}" ${HOURS:+HOURS=$HOURS} "${resume[@]}"
             echo "started.  When it has ended: steps/M1.sh fetch && steps/M1.sh score"
         else
             echo "This would start an 11 h Kaggle GPU run '$NAME' (command scale $SCALE${RESUME:+, resuming $RESUME})" \
                  "on kernel $SLUG.  Nothing was started.  To start it: steps/M1.sh launch --yes"
-            DRY_RUN=1 KERNEL_SLUG=$SLUG TASK=walk kaggle/run.sh RUN_NAME="$NAME" WALK_COMMAND_SCALE="$SCALE" \
+            DRY_RUN=1 KERNEL_SLUG=$SLUG TASK=walk kaggle/run.sh RUN_NAME="$NAME" WALK_COMMAND_SCALE="$SCALE" MOTOR_PROFILE="${PROFILE:-}" ${HOURS:+HOURS=$HOURS} \
                 "${resume[@]}" | tail -n 8
         fi
         ;;

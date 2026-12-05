@@ -90,6 +90,7 @@ KICK_FIT = ""                             # a fit made on the standard robot mod
                                           # was made on the older hand model: not for the kick)
 WALK_COMMAND_SCALE = -1.0                 # walk: x the team's command ranges (0 = stand); -1 = not given (a fresh
                                           # run starts at 0, a resumed one keeps its checkpoint's value)
+MOTOR_PROFILE = ""                        # PH_K1_MOTOR_PROFILE of the training ("" = the plant default, datasheet3)
 WALK_WANDB_PROJECT = "Akos pH Walk"       # walk: W&B project
 WALK = "policies/walk_teacher.pt"         # the walk policy the kick plan acts through (TorchScript, 75 -> 22)
 KICK_WANDB_PROJECT = "Akos pH Kick MBRL"
@@ -228,7 +229,7 @@ def main():
     video_every_min = d["video_every_min"] if VIDEO_EVERY_MIN < 0 else VIDEO_EVERY_MIN
     settings = {k: globals()[k] for k in ("TASK", "BRANCH", "FIT", "RESIDUAL", "MODE", "NUM_ENVS", "HOURS", "SAVE_EVERY",
                                           "SAVE_EVERY_MIN", "WANDB_ENTITY", "WANDB_PROJECT", "TRAIN_ARGS", "RESUME",
-                                          "SESSION_HOURS", "MARGIN_MINUTES", "WALK_COMMAND_SCALE")}
+                                          "SESSION_HOURS", "MARGIN_MINUTES", "WALK_COMMAND_SCALE", "MOTOR_PROFILE")}
     settings.update(run_name=run_name, iterations=iterations, video_every=video_every, video_every_min=video_every_min)
     log(json.dumps(settings))
     log(f"network: github {'ok' if reachable('github.com') else 'NO'}, pypi {'ok' if reachable('pypi.org') else 'NO'}")
@@ -276,7 +277,8 @@ def main():
     env = {"WANDB_API_KEY": wandb_key, "WANDB_ENTITY": WANDB_ENTITY, "WANDB_USERNAME": WANDB_ENTITY,
            "MUJOCO_GL": gl or "egl", "PYOPENGL_PLATFORM": gl or "egl", "PYTHONUNBUFFERED": "1",
            "PH_K1_ROOT": str(SRC / "external" / "full-body"),
-           "PYTHONFAULTHANDLER": "1"}  # a crash in native code (SIGSEGV) prints the Python stack into train.log
+           "PYTHONFAULTHANDLER": "1",
+           **({"PH_K1_MOTOR_PROFILE": MOTOR_PROFILE} if MOTOR_PROFILE else {})}  # training only, not the setup tests; a crash in native code (SIGSEGV) prints the Python stack into train.log
     budget = SESSION_HOURS * 60 - (time.time() - KERNEL_START) / 60 - MARGIN_MINUTES
     if HOURS > 0:
         budget = min(budget, HOURS * 60)
