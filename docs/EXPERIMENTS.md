@@ -1031,7 +1031,7 @@ neither breaks nor blows up the derivative.  Not covered by this: repeated steps
 
 ## Older packages for the comparison rows (PPO on pH and the planner)
 
-### M0: plain PPO walk in MuJoCo (the model-free reference)  **Built 4 Dec; Kaggle check pending.**  Repeat: `TASK=mujoco-walk kaggle/run.sh ...`
+### M0: plain PPO walk in MuJoCo (the model-free reference)  **Check passed 5 Dec; 10 h run `walk-mujoco-v1` started 5 Dec.**  Repeat: `TASK=mujoco-walk kaggle/run.sh ...`
 - The reference for M1: the team's own walk training, unchanged: k1_sprint `train.py` (Eric Plass's walk task, the
   same agent contract as the pH walk), physics through rl_core's mjlab adapter (MuJoCo-Warp). `--variant base` = the
   task walk_v9 was trained on, the variant the pH walk task copies. From scratch (no `--init`), 4096 robots.
@@ -1045,6 +1045,10 @@ neither breaks nor blows up the derivative.  Not covered by this: repeated steps
   gradient norms before clipping, share of clipped minibatches), weight and gradient histograms every 100 updates,
   a video of the current policy every 60 min and of the final one (`rl_core.eval.record`), the final policy, model
   and configs as an artifact. Kernel: `kaggle/train_mujoco.py` (the wrapper `WRAPPER` runs train.py unchanged).
+- Check `walk-mujoco-check` (Kaggle T4, 5 Dec 00:41, MINUTES=12): setup 1.3 min, 24-27 k steps/s (4.1 s per
+  update of 98 k steps), 199 updates in 13 min; mean reward -7.7 -> -3.4; checkpoints, policy.pt, W&B, two videos.
+  A 13 s video takes about 10 min on Kaggle (rendered in its own process; training runs about 10 % slower meanwhile),
+  so the wrapper now stops a video process after 20 min. At this speed 10 h = about 8,700 updates, 0.85 B steps.
 - Not the published Walking Motion repo (humanoid-walk, Genesis): its core library `genesis_core` is no longer on
   Gitea, and the team lists it among the earlier skills.
 

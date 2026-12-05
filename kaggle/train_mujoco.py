@@ -91,6 +91,7 @@ ap.add_argument("--videos", type=Path, required=True)
 ap.add_argument("--video-every-min", type=float, default=60.0)
 ap.add_argument("--video-gl", default="", help="MuJoCo GL backend of the video process; empty: no videos")
 ap.add_argument("--video-seconds", type=float, default=13.0)
+ap.add_argument("--video-timeout-min", type=float, default=20.0, help="a video process running longer is stopped")
 ap.add_argument("--hist-every", type=int, default=100, help="weight and gradient histograms every N updates")
 ap.add_argument("--config", default="{}", help="JSON: the kernel's settings, for the W&B config")
 args = ap.parse_args(sys.argv[1:split])
@@ -205,18 +206,28 @@ class WandbRunner(train.OnPolicyRunner):
         env = {**os.environ, "MUJOCO_GL": args.video_gl, "PYOPENGL_PLATFORM": args.video_gl}
         with open(log, "w") as out:
             proc = subprocess.Popen(cmd, env=env, stdout=out, stderr=subprocess.STDOUT)
-        self.video_job = {"proc": proc, "mp4": mp4, "it": it, "log": log, "key": key}
+        self.video_job = {"proc": proc, "mp4": mp4, "it": it, "log": log, "key": key, "start": time.monotonic()}
         print(f"[wandb] filming iteration {it} -> {mp4.name}", flush=True)
 
     def poll_video(self, wait=False):
         job = self.video_job
-        if job is None or (not wait and job["proc"].poll() is None):
+        if job is None:
             return {}
-        job["proc"].wait()
+        left = job["start"] + 60 * args.video_timeout_min - time.monotonic()
+        if job["proc"].poll() is None and not wait and left > 0:
+            return {}
+        try:
+            job["proc"].wait(timeout=max(left, 0))
+        except subprocess.TimeoutExpired:
+            job["proc"].kill()
+            job["proc"].wait()
+            print(f"[wandb] video of iteration {job['it']} stopped after {args.video_timeout_min:.0f} min", flush=True)
         self.video_job = None
+        minutes = (time.monotonic() - job["start"]) / 60
         if job["proc"].returncode == 0 and job["mp4"].exists():
+            print(f"[wandb] video of iteration {job['it']} done in {minutes:.1f} min", flush=True)
             return {job["key"]: wandb.Video(str(job["mp4"]), format="mp4", caption=f"iteration {job['it']}"),
-                    f"{job['key']}_iteration": job["it"]}
+                    f"{job['key']}_iteration": job["it"], f"{job['key']}_minutes": minutes}
         print(f"[wandb] video of iteration {job['it']} failed (exit {job['proc'].returncode}): {job['log']}", flush=True)
         return {}
 
