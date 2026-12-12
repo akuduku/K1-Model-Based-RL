@@ -47,6 +47,7 @@ One folder per analysis: `Training Polices/Diagramms/<date>_<run A>_vs_<run B>/`
 The script stops instead of drawing something wrong when:
 
 - an input is missing;
+- a signal it reads has a NaN or infinite value (a diverged run);
 - a signal is logged twice for one update;
 - a per-update signal has a hole;
 - "Total steps" restarts or goes backwards. Resumed runs are not supported yet.

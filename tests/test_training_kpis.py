@@ -207,6 +207,12 @@ def test_hole_in_train_after_its_first_point_fails(tmp_path):
         read(make_run(tmp_path, "a", skip=("Train/mean_reward",)))
 
 
+@pytest.mark.parametrize("value", [math.nan, math.inf])
+def test_non_finite_value_fails(tmp_path, value):
+    with pytest.raises(K.KPIError, match="Loss/value is (nan|inf) at update 0"):
+        read(make_run(tmp_path, "a", tags={**PH_TAGS, "Loss/value": value}))
+
+
 def test_duplicate_update_fails(tmp_path):
     run = make_run(tmp_path, "a")
     w = SummaryWriter(str(run / "runs" / "a"))

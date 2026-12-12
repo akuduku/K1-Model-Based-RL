@@ -23,9 +23,9 @@ Definitions (both runs use rsl-rl, 98,304 steps per update):
                     checks the window only on steps where a robot resets.  So the held value is read one update
                     after the edge (update % 50 == 1) and placed at the window's last update.
 
-The script stops with an error instead of drawing something wrong: missing inputs, a signal logged twice for one
-update, a per-update signal with a hole, a log whose "Total steps" restarts or goes backwards (a resumed run is not
-supported), a held fall share that changes inside a window.
+The script stops with an error instead of drawing something wrong: missing inputs, a NaN or infinite value, a signal
+logged twice for one update, a per-update signal with a hole, a log whose "Total steps" restarts or goes backwards (a
+resumed run is not supported), a held fall share that changes inside a window.
 """
 
 from __future__ import annotations
@@ -119,6 +119,8 @@ def load_events(files: list[Path]) -> dict[str, dict[int, tuple[float, float]]]:
                     x = float(tensor_util.make_ndarray(v.tensor).item())
                 else:
                     continue
+                if not math.isfinite(x):                 # NaN means "not logged" further down: never let one in
+                    raise KPIError(f"{f.name}: {v.tag} is {x} at update {ev.step} (a diverged run?)")
                 series = out.setdefault(v.tag, {})
                 if ev.step in series:
                     raise KPIError(f"{f.name}: update {ev.step} of {v.tag} is logged twice (a restarted run?)")
