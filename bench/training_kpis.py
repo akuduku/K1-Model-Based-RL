@@ -110,8 +110,8 @@ def load_events(files: list[Path]) -> dict[str, dict[int, tuple[float, float]]]:
             if not ev.HasField("summary"):
                 continue
             for v in ev.summary.value:
-                # rsl-rl's "<tag>/time" series count seconds, not updates: never mix them in
-                if v.tag.endswith("/time") or v.tag not in WANTED:
+                # exact names only: this also leaves out rsl-rl's "<tag>/time" series, which count seconds, not updates
+                if v.tag not in WANTED:
                     continue
                 if v.HasField("simple_value"):
                     x = float(v.simple_value)
@@ -424,6 +424,8 @@ def main(argv=None) -> int:
     args.command = [f'"{a}"' if " " in a else a for a in argv]
     if len(args.runs) < 2:
         ap.error("give at least two run folders")
+    if args.window < 3:
+        ap.error("--window must be at least 3 updates")  # a held fall share is read inside the window, edges excluded
     try:
         runs = [read_run(p, args.window, args.policy_dt) for p in args.runs]
     except KPIError as e:

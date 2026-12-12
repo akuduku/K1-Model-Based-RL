@@ -22,13 +22,15 @@ TEAM_TAGS = {"Grad/actor_norm_mean": 1.5, "Grad/actor_clipped_share": 0.25}
 
 
 def make_run(root: Path, name: str, n: int = 3, tags: dict | None = None, train_from: int = 0, fall=None,
-             log: str | None = None, cpu_solve: bool = False, skip: tuple = (), files: int = 1) -> Path:
-    """A run folder with n updates: collection 2 s + learning 1 s per update, wall time 1000 + 10 u."""
+             log: str | None = None, cpu_solve: bool = False, skip: tuple = (), files: int = 1,
+             events_from: int = 0) -> Path:
+    """A run folder with n updates: collection 2 s + learning 1 s per update, wall time 1000 + 10 u.
+    The log always has all n updates; the events start at events_from."""
     run = root / name
     ev = run / "runs" / name
     ev.mkdir(parents=True)
     (run / "logs").mkdir()
-    chunks = [range(u, n, files) for u in range(files)] if files > 1 else [range(n)]
+    chunks = [range(events_from + i, n, files) for i in range(files)]
     for chunk in chunks:
         w = SummaryWriter(str(ev))
         for u in chunk:
@@ -60,12 +62,15 @@ def sparse_fall(u):
 sparse_fall.tag = K.FALL_SPARSE
 
 
-def held_fall(n_slip_from: int):
+def held_fall(n_slip_from: int, mixed_after_slip: bool = False):
     """The team's held series: 0.0 before the first window, a mixed value at the window edge, the window's value
-    held after it.  From update n_slip_from on, the edge slips by one update (no mixed value, as near 7800)."""
+    held after it.  From update n_slip_from on, the edge slips by one update: a clean change at u % W == 0 (as near
+    7800), or with mixed_after_slip a mixed value there and the clean one only from u % W == 1."""
     def value(u):
         k = (u + 1) // W if u < n_slip_from else u // W       # windows closed so far
         if u < n_slip_from and u % W == W - 1 and k >= 1:      # the mixed update at the edge
+            return 0.1 * (k - 1) + 0.01
+        if mixed_after_slip and u >= n_slip_from and u % W == 0:
             return 0.1 * (k - 1) + 0.01
         return 0.1 * k if k >= 1 else 0.0
     value.tag = K.FALL_HELD
@@ -80,12 +85,15 @@ def read(run, **kw):
 
 
 def test_tag_spellings_map_to_the_same_columns_and_time_tags_are_ignored(tmp_path):
-    a = read(make_run(tmp_path, "a", tags=PH_TAGS))
+    run = make_run(tmp_path, "a", tags=PH_TAGS)
+    events = K.load_events(K.find_inputs(run)[0])
+    assert "Train/mean_reward/time" not in events and sorted(events["Train/mean_reward"]) == [0, 1, 2]
+    a = read(run)
     b = read(make_run(tmp_path, "b", tags=TEAM_TAGS))
     for r in (a, b):
         assert r["cols"]["grad_actor"].tolist() == [1.5] * 3
         assert r["cols"]["clip_actor"].tolist() == [0.25] * 3
-        assert r["n"] == 3 and r["update"].tolist() == [0, 1, 2]        # step 500 of the /time tag is no update
+        assert r["cols"]["reward"].tolist() == [0.0, 1.0, 2.0]          # not the /time tag's 7.0
     assert a["tags"]["grad_actor"] == "Grad/actor/total" and b["tags"]["grad_actor"] == "Grad/actor_norm_mean"
 
 
@@ -135,9 +143,9 @@ def test_sparse_fall_share_off_the_window_end_fails(tmp_path):
         read(make_run(tmp_path, "a", n=12, fall=off))
 
 
-@pytest.mark.parametrize("slip_from", [10_000, 12])
-def test_held_fall_share_one_value_per_window(tmp_path, slip_from):
-    r = read(make_run(tmp_path, "a", n=30, fall=held_fall(slip_from)))
+@pytest.mark.parametrize("slip_from, mixed_after_slip", [(10_000, False), (12, False), (12, True)])
+def test_held_fall_share_one_value_per_window(tmp_path, slip_from, mixed_after_slip):
+    r = read(make_run(tmp_path, "a", n=30, fall=held_fall(slip_from, mixed_after_slip)))
     # windows end at 4, 9, 14, 19, 24; the one ending at 24 is read at 26 and needs 26..28: n = 30 is enough
     assert [u for u, _ in r["falls"]] == [4, 9, 14, 19, 24]
     assert [v for _, v in r["falls"]] == pytest.approx([0.1, 0.2, 0.3, 0.4, 0.5])   # no 0.0, no mixed values
@@ -178,6 +186,11 @@ def test_total_steps_going_back_fails(tmp_path):
 
 
 def test_resumed_run_events_starting_late_fail(tmp_path):
+    with pytest.raises(K.KPIError, match="Policy/mean_std.*missing \\[0\\]"):     # only Train/* may start late
+        read(make_run(tmp_path, "a", n=4, events_from=1))
+
+
+def test_log_longer_than_the_events_fails(tmp_path):
     run = make_run(tmp_path, "a", n=4)
     (run / "logs" / "train.log").write_text("".join(f"   Total steps: {(u + 1) * PER} \n" for u in range(5)))
     with pytest.raises(K.KPIError, match="once per update"):
@@ -221,6 +234,13 @@ def _without_learning_time(tmp_path):
     return run
 
 
+@pytest.mark.parametrize("window", [0, 2])
+def test_too_small_window_is_refused(tmp_path, capsys, window):
+    with pytest.raises(SystemExit):
+        K.main(["a", "b", "--out", str(tmp_path / "out"), "--window", str(window)])
+    assert "--window must be at least 3" in capsys.readouterr().err
+
+
 # ----------------------------------------------------------------------------------------------- outputs
 
 
@@ -243,4 +263,9 @@ def test_outputs(tmp_path):
             assert (out / "figures" / f"{name}.{ext}").stat().st_size > 0
     t1 = (out / "figures" / "T1.md").read_text()
     assert "| Linear solve on CPU | yes | no |" in t1
+    # 12 updates: 36 s of PPO loop, 110 s on the clock, 1,200 steps
+    assert "| PPO-loop hours (collection + learning) | 0.01 | 0.01 |" in t1
+    assert "| Clock hours (first to last update) | 0.03 | 0.03 |" in t1
+    assert "| Clock minus PPO-loop hours | 0.02 | 0.02 |" in t1
+    assert "| Steps/s (steps / PPO-loop seconds) | 33 | 33 |" in t1
     assert "Not logged:" in t1 and "0_walk-ph-x: entropy" in t1
