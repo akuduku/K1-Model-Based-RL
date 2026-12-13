@@ -14,6 +14,9 @@ weight and gradient histograms every 100 updates; a video of the current policy 
 of the final one (Video/final) (rl_core.eval.record: the sprint's scripted run, in its own process); the final policy, model and
 configs as a W&B artifact.
 
+MOTOR_PROFILE "" trains with the motor table in the team's snapshot (k1_skill_cfg, as walk-mujoco-v1 did); "datasheet3"
+puts the team's newer table over it, in training and videos (MOTORS below: both repos stay unchanged).
+
 Kept in /kaggle/working: runs/<RUN_NAME>/ (model_<N>.pt every 100 updates, cfgs.pkl, policy.pt, TensorBoard
 events), videos/ (mp4 + the policy_<N>.pt each was filmed from), logs/, summary.txt.
 run.sh overrides the settings below in the copy it pushes:  TASK=mujoco-walk kaggle/run.sh RUN_NAME=... MINUTES=...
@@ -36,13 +39,14 @@ NUM_ENVS = 4096
 MINUTES = 600.0                          # training wall-clock budget (train.py --minutes, checked every 100 updates)
 MAX_ITERATIONS = 1000000                 # train.py --max_iterations; MINUTES ends the run first
 VIDEO_EVERY_MIN = 60.0                   # a video of the current policy this often; 0 = only the final one
+MOTOR_PROFILE = ""                       # "" = the snapshot's motor table; "datasheet3" = Organisatorisch/k1_motor_model.md
 TRAIN_ARGS = ""                          # extra train.py arguments, e.g. "--resume /kaggle/input/.../model_900.pt"
 SPRINT_BRANCH = "main"
 RL_CORE_BRANCH = "main"
 WANDB_ENTITY = "karl-jahnel-universit-t-leipzig"
 WANDB_PROJECT = "Akos K1 Walk PPO"
 SETTINGS = ("TASK", "BRANCH", "RUN_NAME", "VARIANT", "NUM_ENVS", "MINUTES", "MAX_ITERATIONS", "VIDEO_EVERY_MIN",
-            "TRAIN_ARGS", "SPRINT_BRANCH", "RL_CORE_BRANCH", "WANDB_ENTITY", "WANDB_PROJECT")
+            "MOTOR_PROFILE", "TRAIN_ARGS", "SPRINT_BRANCH", "RL_CORE_BRANCH", "WANDB_ENTITY", "WANDB_PROJECT")
 
 SPRINT_REPO = "https://github.com/akuduku/k1-sprint.git"
 RL_CORE_REPO = "https://github.com/akuduku/k1-rl-core.git"
@@ -70,6 +74,95 @@ r.update_scene(mujoco.MjData(m))
 print("render ok", r.render().shape)
 """
 
+MOTORS = r'''"""Motor tables for the team's K1 task (written by the Kaggle kernel train_mujoco.py as k1_motor_profile.py).
+
+Training: task_cfgs() changes k1_skill_cfgs' env_cfg (so the run's cfgs.pkl holds the new values), env_class() the env.
+Videos:   python k1_motor_profile.py PROFILE <rl_core.eval.record arguments>  (rl_core's mjlab K1, its own motor table)
+"""
+import dataclasses
+import re
+import sys
+
+# datasheet3: rl_core 5611de2 as resolved in Organisatorisch/k1_motor_model.md.  Torque limit: effort up to knee_speed,
+# then linear to zero at speed.  action_scale_rad [rad] is the robot's contract, unchanged from the older table: the
+# task would otherwise compute 0.25 * effort / kp from the new torques.  Not modelled: backlash (10' hips, 15' knees).
+PROFILES = {
+    "datasheet3": {
+        "actuators": {
+            ".*_Hip_Pitch": dict(kp=80.0, kd=4.0, effort=30.0, armature=0.03891, speed=15.77, knee_speed=13.14, action_scale_rad=0.2125),
+            ".*_Hip_Roll": dict(kp=80.0, kd=4.0, effort=57.0, armature=0.0324, speed=12.28, knee_speed=10.08, action_scale_rad=0.2375),
+            ".*_Hip_Yaw": dict(kp=80.0, kd=4.0, effort=30.0, armature=0.02462, speed=17.49, knee_speed=14.04, action_scale_rad=0.1196875),
+            ".*_Knee_Pitch": dict(kp=80.0, kd=4.0, effort=96.0, armature=0.065, speed=12.79, knee_speed=9.446, action_scale_rad=0.35),
+            ".*_Ankle_Pitch": dict(kp=50.0, kd=3.072, effort=30.0, armature=0.03955, damping=0.2, speed=17.59, knee_speed=9.961, action_scale_rad=0.1915),
+            ".*_Ankle_Roll": dict(kp=50.0, kd=1.115, effort=30.0, armature=0.0113, damping=0.2, speed=17.59, knee_speed=9.961, action_scale_rad=0.1915),
+            ".*_Shoulder_.*": dict(kp=10.0, kd=1.0, effort=14.0, armature=0.001, speed=32.99, knee_speed=10.47, action_scale_rad=0.35),
+            "Head_.*": dict(kp=4.0, kd=0.25, effort=6.0, armature=0.001, speed=7.85, knee_speed=7.85, action_scale_rad=0.375),
+        },
+        "delay_steps": (1, 8),            # physics steps of 5 ms: 5-40 ms, kept with probability 0.3 as before
+        "foot_friction": (0.3, 2.0),
+    },
+}
+
+def task_cfgs(cfgs, profile):
+    """k1_skill_cfgs' (env_cfg, obs_cfg, reward_cfg, command_cfg) with the profile's motors, delay and foot friction."""
+    table, env_cfg = PROFILES[profile], cfgs[0]
+    groups = {group["joints"][0]: group for group in env_cfg["actuators"]}
+    if set(groups) != set(table["actuators"]):
+        raise ValueError(f"the task's actuator groups {sorted(groups)} are not the profile's {sorted(table['actuators'])}")
+    for key, values in table["actuators"].items():
+        groups[key].update(values)
+    env_cfg["motor_profile"] = profile
+    env_cfg["min_delay"], env_cfg["max_delay"] = table["delay_steps"]
+    env_cfg["foot_friction"] = table["foot_friction"]
+    return cfgs
+
+
+def env_class(base):
+    """The task's env; an actuator group with action_scale_rad gets that action scale instead of 0.25 * effort / kp."""
+
+    class MotorProfileEnv(base):
+        def init_buffers(self):
+            super().init_buffers()
+            for group in self.env_cfg["actuators"]:
+                if "action_scale_rad" in group:
+                    for i, name in enumerate(self.env_cfg["joint_names"]):
+                        if any(re.fullmatch(pattern, name) for pattern in group["joints"]):
+                            self.action_scale[i] = group["action_scale_rad"]
+
+    MotorProfileEnv.__name__ = base.__name__
+    return MotorProfileEnv
+
+
+def patch_rl_core(profile):
+    """The profile in the robot rl_core's own environments build (get_k1_robot_cfg), changed in place: importing
+    rl_core.plant already builds it.  Its action scales were computed from the older table, as the profile wants them."""
+    from rl_core.plant.k1_constants import K1_ACTION_SCALE, K1_ARTICULATION
+
+    table, done = PROFILES[profile], set()
+    for actuator in K1_ARTICULATION.actuators:
+        key = actuator.target_names_expr[0]
+        m = table["actuators"][key]
+        if any(abs(K1_ACTION_SCALE[pattern] - m["action_scale_rad"]) > 1e-9 for pattern in actuator.target_names_expr):
+            raise RuntimeError(f"{key}: rl_core's action scale {K1_ACTION_SCALE[key]} is not {m['action_scale_rad']}")
+        actuator.motor = dataclasses.replace(
+            actuator.motor, armature=m["armature"], effort_limit=m["effort"], velocity_limit=m["speed"],
+            knee_point_velocity=m["knee_speed"], stiffness=m["kp"], damping=m["kd"])
+        actuator.armature, actuator.effort_limit = m["armature"], m["effort"]
+        actuator.stiffness, actuator.damping = m["kp"], m["kd"]
+        actuator.viscous_damping = m.get("damping")
+        actuator.delay_min_lag, actuator.delay_max_lag = table["delay_steps"]
+        done.add(key)
+    if done != set(table["actuators"]):
+        raise RuntimeError(f"rl_core's K1 has no actuator group {sorted(set(table['actuators']) - done)}")
+
+
+if __name__ == "__main__":
+    patch_rl_core(sys.argv[1])
+    from rl_core.eval.record import main
+
+    main(sys.argv[2:])
+'''
+
 WRAPPER = r'''"""k1_sprint/train.py, unchanged, with W&B (written by the Kaggle kernel train_mujoco.py):
     python k1_wandb_train.py --sprint-dir DIR --project P --name N --videos DIR [...] -- <train.py arguments>"""
 import argparse
@@ -93,6 +186,7 @@ ap.add_argument("--video-gl", default="", help="MuJoCo GL backend of the video p
 ap.add_argument("--video-seconds", type=float, default=13.0)
 ap.add_argument("--video-timeout-min", type=float, default=20.0, help="a video process running longer is stopped")
 ap.add_argument("--hist-every", type=int, default=100, help="weight and gradient histograms every N updates")
+ap.add_argument("--motor-profile", default="", help="k1_motor_profile.PROFILES; empty: the task's own motor table")
 ap.add_argument("--config", default="{}", help="JSON: the kernel's settings, for the W&B config")
 args = ap.parse_args(sys.argv[1:split])
 train_argv = sys.argv[split + 1:]
@@ -138,6 +232,14 @@ def clip_and_record(parameters, max_norm, *rest, **kw):
 torch.nn.utils.clip_grad_norm_ = clip_and_record
 
 import train  # noqa: E402  k1_sprint/train.py
+
+if args.motor_profile:
+    import k1_motor_profile  # beside this file
+
+    _task_cfgs = train.k1_skill_cfgs
+    train.k1_skill_cfgs = lambda xml: k1_motor_profile.task_cfgs(_task_cfgs(xml), args.motor_profile)
+    train.K1SprintEnv = k1_motor_profile.env_class(train.K1SprintEnv)
+    print(f"[motors] profile {args.motor_profile}: {json.dumps(k1_motor_profile.PROFILES[args.motor_profile])}", flush=True)
 
 RUNNER = []
 
@@ -201,7 +303,9 @@ class WandbRunner(train.OnPolicyRunner):
         stem = f"{args.name}_{'final_' if key == 'Video/final' else ''}it{it}"
         mp4, log = args.videos / f"{stem}.mp4", args.videos / f"{stem}.log"
         mp4.unlink(missing_ok=True)
-        cmd = [sys.executable, "-m", "rl_core.eval.record", "--task", "sprint", "--policy", str(policy),
+        record = ([str(Path(k1_motor_profile.__file__).resolve()), args.motor_profile] if args.motor_profile
+                  else ["-m", "rl_core.eval.record"])
+        cmd = [sys.executable, *record, "--task", "sprint", "--policy", str(policy),
                "--output", str(mp4), "--seconds", str(args.video_seconds)]
         env = {**os.environ, "MUJOCO_GL": args.video_gl, "PYOPENGL_PLATFORM": args.video_gl}
         with open(log, "w") as out:
@@ -358,10 +462,11 @@ def main():
 
     wrapper = Path("/tmp/k1_wandb_train.py")
     wrapper.write_text(WRAPPER)
+    (wrapper.parent / "k1_motor_profile.py").write_text(MOTORS)
     config = {**settings, "commits": commits, "setup_min": round(setup_min, 1)}
     cmd = [PY, wrapper, "--sprint-dir", SPRINT, "--project", WANDB_PROJECT, "--entity", WANDB_ENTITY,
            "--name", RUN_NAME, "--videos", VIDEOS, "--video-every-min", VIDEO_EVERY_MIN, "--video-gl", gl,
-           "--config", json.dumps(config), "--",
+           "--motor-profile", MOTOR_PROFILE, "--config", json.dumps(config), "--",
            "-e", RUN_NAME, "-B", NUM_ENVS, "--max_iterations", MAX_ITERATIONS, "--minutes", MINUTES,
            "--log_root", RUNS, "--variant", VARIANT, *TRAIN_ARGS.split()]
     env = {"WANDB_API_KEY": wandb_key, "WANDB_DIR": "/tmp", "MUJOCO_GL": "disable", "PYOPENGL_PLATFORM": "egl",
